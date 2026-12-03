@@ -206,7 +206,7 @@ allowlist (rejecting `none`/HS* at config load and at verification) and mandator
 | `EDGE-9` | Medium | 4 | E | TLS 1.2 cipher suite downgrade to CBC-mode suites via misconfiguration |
 | `LOG-5` | Medium | 4 | I | attestation.cms.parser_panic log exposes input_len of adversarial CMS envelope |
 | `LOG-6` | Medium | 4 | I | Enclave error strings propagate verbatim through VSOCK to host logs |
-| `DOS-7` | Low | 3.8 | D | Per-principal rate-limiter map grows unboundedly, leaking memory across a long-lived process |
+| `DOS-7` | Low | 3.8 | D | Per-principal rate-limiter map grows unboundedly, leaking memory across a long-lived process (mitigated by idle eviction) |
 | `AUTHZ-4` | Low | 3.6 | ES | LDAP fail-open gap: malformed principal reaches static-group check when resolver is nil |
 | `AUTHZ-9` | Low | 3.4 | E | Members-static-or-LDAP exclusivity violation allows cross-source union if config validation bypassed |
 | `LOG-4` | Low | 3.4 | TR | Log injection via user-controlled principal strings in text log format |
@@ -550,7 +550,7 @@ This surface exists only when the optional `oauth:` block is enabled; when disab
 | `EDGE-9` | Medium | 4 | E | TLS 1.2 CBC-mode downgrade via misconfiguration | `MinVersion: TLS12` + AEAD-only `CipherSuites` hard-coded `main.go:209-219` |
 | `LOG-5` | Medium | 4 | I | parser_panic log exposes input_len of adversarial CMS envelope | Raw bytes never logged; only `"input_len"` count `attestation.go:127-130` |
 | `LOG-6` | Medium | 4 | I | Enclave error strings propagate verbatim to host logs | HTTP client receives only generic "Signing failed" `server.go:304`; raw enclave error not forwarded to caller |
-| `DOS-7` | Low | 3.8 | D | Per-principal rate-limiter map grows unboundedly | Documented intentional no-eviction `ratelimit.go:22-23`; footprint O(unique Kerberos principals) |
+| `DOS-7` | Low | 3.8 | D | Per-principal rate-limiter map grows unboundedly | Idle entries are evicted: an entry unused for at least the time to refill an empty bucket (`burst/rps`, floor 1m) is dropped by a sweep amortized inside `allow` (no goroutine, `ratelimit.go`), so eviction never changes what is allowed and memory tracks recently active principals. The principal key now derives from the ticket (`EDGE-10`), so a client can no longer mint keys by forging realms. A non-refilling bucket (`RATE_LIMIT_RPS<=0`) is never evicted |
 | `AUTHZ-4` | Low | 3.6 | ES | Malformed principal reaches static-group check when resolver is nil | `errMalformedPrincipal` fail-closed when resolver≠nil `ldap_resolver.go:42-47`; static path explicit |
 | `AUTHZ-9` | Low | 3.4 | E | Static-or-LDAP exclusivity violation allows cross-source union | Hard error at `LoadConfig` if both set `config.go:230-234` |
 | `LOG-4` | Low | 3.4 | TR | Log injection via user-controlled principal strings (text format) | `LOG_FORMAT=json` (recommended) escapes control chars; stdlib slog handlers quote attribute values |
