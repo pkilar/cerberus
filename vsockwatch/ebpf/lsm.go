@@ -209,6 +209,10 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 		return fmt.Errorf("vsockwatch/ebpf: parsing embedded LSM object: %w", err)
 	}
 
+	if err := setEnclaveConstants(spec); err != nil {
+		return err
+	}
+
 	coll, err := cilium.NewCollection(spec)
 	if err != nil {
 		return fmt.Errorf("vsockwatch/ebpf: loading LSM program into kernel: %w", err)
