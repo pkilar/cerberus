@@ -36,8 +36,24 @@ LimitNOFILE=65536
 RuntimeDirectory=cerberus-vsock-watch
 RuntimeDirectoryMode=0750
 
-# CAP_BPF/CAP_PERFMON: load and attach the eBPF probe (falls back to
-# CAP_SYS_ADMIN on kernels without the split BPF capabilities, pre-5.8).
+# CAP_BPF/CAP_PERFMON: load and attach the eBPF probes. On a mainline kernel >=
+# 6.1 these two are sufficient: bpf_prog_load() (kernel/bpf/syscall.c) gates on
+# bpf_capable() = CAP_BPF||CAP_SYS_ADMIN and, for tracepoint and LSM programs
+# (is_perfmon_prog_type), on perfmon_capable() = CAP_PERFMON||CAP_SYS_ADMIN;
+# map creation (ARRAY/PERCPU_ARRAY/RINGBUF) and BPF_LINK_CREATE for both
+# program types carry no further capability check; reading ring buffers is
+# mmap() of an fd the process already owns.
+# CAP_SYS_ADMIN: kept, NOT required by mainline for any of the above, but
+# required on Debian kernels, which this package is installed on.
+# link.Tracepoint() attaches through perf_event_open(2), and Debian patches
+# that syscall with `if (perf_paranoid_any() && !capable(CAP_SYS_ADMIN)) return
+# -EACCES;` and default kernel.perf_event_paranoid to 3 (Debian patch
+# "security,perf: Allow further restriction of perf_event_open"; the mainline
+# paranoid>=2 check is only perf_allow_kernel()/perf_allow_tracepoint(),
+# satisfied by CAP_PERFMON). CAP_PERFMON alone therefore fails the eBPF
+# detector's attach with EACCES there. Drop it only on a fleet whose kernels
+# keep the mainline default (paranoid 2), and re-verify load+attach on real
+# hardware first.
 # CAP_SYS_PTRACE: resolve /proc/<pid>/exe for a pid running under a
 # different uid than this service (allowlist.go's Event.Exe resolution) —
 # without it, readlink(/proc/<pid>/exe) for another user's process fails and
@@ -45,7 +61,7 @@ RuntimeDirectoryMode=0750
 # CAP_AUDIT_CONTROL: run `auditctl -l` to verify the auditd rule is still
 # installed (tamper.go's AuditRulePresent) — without it every check errors
 # and the audit-rule-removal tamper alert can never fire.
-# CAP_DAC_READ_SEARCH: this account (cerberus-audit) (cerberus-audit) runs in no supplementary
+# CAP_DAC_READ_SEARCH: this account (cerberus-audit) runs in no supplementary
 # groups, yet BOTH detectors must READ root-owned paths that no other cap here
 # bypasses - DAC read checks are bypassed only by this cap (or the broader
 # CAP_DAC_OVERRIDE, which also grants write and is not needed):
@@ -63,17 +79,27 @@ RuntimeDirectoryMode=0750
 # unconditionally since blocking defaults to off and is toggled at runtime,
 # not at install time — matching how CAP_BPF/CAP_PERFMON are granted even
 # though --disable-ebpf can turn off eBPF.
-# CAP_MAC_ADMIN: load/attach the preventive LSM gate (BPF_PROG_TYPE_LSM on
+# CAP_MAC_ADMIN: the preventive LSM gate (BPF_PROG_TYPE_LSM on
 # socket_connect, CERBERUS_VSOCK_WATCH_LSM_MONITOR/_LSM_ENFORCE,
-# docs/vsock-connect-detection.md §4.6) — distinct from CAP_BPF/CAP_PERFMON,
-# which only cover ordinary (tracepoint) program types. Granted
+# docs/vsock-connect-detection.md §4.6). Kept because the gate's load/attach
+# was verified on real hardware with this set, NOT because a mainline kernel
+# demands it: kernel/bpf/{syscall,bpf_lsm,trampoline}.c and the verifier at
+# v6.1 contain no CAP_MAC_ADMIN check (LSM programs fall under CAP_BPF +
+# CAP_PERFMON above). A candidate for removal once a hardware run without it
+# passes. Granted
 # unconditionally for the same reason as CAP_KILL above: both --lsm-monitor/
 # --lsm-enforce and --block are runtime-toggled, not install-time-fixed.
 AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_AUDIT_CONTROL CAP_DAC_READ_SEARCH CAP_KILL CAP_MAC_ADMIN
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_AUDIT_CONTROL CAP_DAC_READ_SEARCH CAP_KILL CAP_MAC_ADMIN
 
-# Security hardening. NoNewPrivileges is intentionally NOT set: the ambient
-# capabilities above must survive exec, which NoNewPrivileges would strip.
+# Security hardening. NoNewPrivileges is deliberately left unset, but NOT
+# because it would strip the ambient capabilities above: it does not
+# (security/commoncap.c cap_bprm_creds_from_file clears ambient only for a
+# set-id or file-capability exec; NO_NEW_PRIVS merely refuses to GAIN
+# privilege there). It is left off because, under SELinux, an exec with
+# no_new_privs set needs an explicit nnp_transition allow for any domain
+# transition, which this unit cannot assume the site policy grants, and the
+# change is not verified on real hardware.
 ProtectSystem=strict
 ProtectHome=yes
 ReadOnlyPaths=/var/log/audit
@@ -82,6 +108,29 @@ ProtectKernelTunables=yes
 # Read-only (not hidden) — this unit only os.Stat()s cgroup paths to resolve
 # ssh-cert-api's cgroup id (allowlist.go), never writes to the cgroup tree.
 ProtectControlGroups=yes
+# The process needs none of these: it opens a netlink socket for the audit
+# rule check, a unix socket for sd_notify/journal, TCP for the webhook and
+# heartbeat, and never changes namespaces, scheduling class, personality,
+# the clock or the hostname.
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectClock=yes
+ProtectHostname=yes
+# AF_NETLINK: NETLINK_AUDIT for `auditctl -l` (CAP_AUDIT_CONTROL, init netns).
+# AF_UNIX: $NOTIFY_SOCKET and the journal. AF_INET/AF_INET6: webhook, heartbeat.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+# Deliberately omitted because they would break a detector:
+#   ProtectProc=/ProcSubset=pid -- both detectors read OTHER users' /proc/<pid>/
+#     exe and cgroup entries, which these hide.
+#   PrivateNetwork=/PrivateUsers= -- the audit netlink socket must be in the
+#     init network namespace, and capabilities must stay in the init user
+#     namespace to apply to bpf(2), perf_event_open(2) and kill(2) at all.
+#   SystemCallFilter= -- would need an exact allowlist including bpf(2) and
+#     perf_event_open(2); not verifiable without the real-hardware run.
+#   PrivateDevices=/DevicePolicy= -- no benefit here and a needless risk to
+#     tracefs/BTF access.
 
 [Install]
 WantedBy=multi-user.target

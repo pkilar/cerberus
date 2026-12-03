@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func TestNewAnomalyAlert(t *testing.T) {
@@ -237,5 +239,130 @@ func TestWebhookShipper_StalledServerDoesNotBlockForever(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("Ship took %v to return, want it bounded by webhookTimeout (~%v)", elapsed, webhookTimeout)
+	}
+}
+
+// TestWebhookShipper_ErrorDoesNotLeakURLToken: Slack and Teams webhook URLs
+// carry their secret in the path, and *url.Error.Error() prints the full URL.
+// The shipper's error ends up in logs, so only scheme://host may survive.
+func TestWebhookShipper_ErrorDoesNotLeakURLToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens here any more: the dial is refused
+
+	const token = "T000SECRET/B000SECRET/xoxb-hunter2"
+	w := WebhookShipper{URL: "http://" + addr + "/services/" + token + "?key=querysecret"}
+	err = w.Ship(t.Context(), Alert{Kind: KindVSockAnomaly, Severity: "critical"})
+	if err == nil {
+		t.Fatal("Ship to a closed port returned nil")
+	}
+	for _, secret := range []string{"hunter2", "T000SECRET", "querysecret", "/services/"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error leaks %q: %v", secret, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "http://"+addr) {
+		t.Errorf("error should still name scheme://host for diagnosis, got: %v", err)
+	}
+}
+
+func TestWebhookShipper_BadURLErrorDoesNotLeakToken(t *testing.T) {
+	// A control character makes http.NewRequest fail with a *url.Error that
+	// quotes the whole raw URL.
+	w := WebhookShipper{URL: "http://example.invalid/services/SECRETTOKEN\x7f"}
+	err := w.Ship(t.Context(), Alert{})
+	if err == nil {
+		t.Fatal("Ship with an unparseable URL returned nil")
+	}
+	if strings.Contains(err.Error(), "SECRETTOKEN") {
+		t.Errorf("error leaks the token: %v", err)
+	}
+}
+
+// The heartbeat URL is a secret in the same way (check-in services key on a
+// path token), so its client must redact too.
+func TestHeartbeatClient_ErrorDoesNotLeakURLToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	err = defaultHeartbeatClient{}.Do(t.Context(), "http://"+addr+"/ping/HBSECRET-uuid")
+	if err == nil {
+		t.Fatal("Do to a closed port returned nil")
+	}
+	if strings.Contains(err.Error(), "HBSECRET") {
+		t.Errorf("error leaks the heartbeat token: %v", err)
+	}
+}
+
+// TestSlackPayload_HostileFieldsCannotForgeLinesOrFormatting: the exe path and
+// comm come from a process the attacker controls (any filename is a legal exe
+// path), and the reason embeds them. None of it may add a line, close the code
+// span it is rendered in, or smuggle markup, mentions, links or terminal /
+// bidi control characters into the Slack message.
+func TestSlackPayload_HostileFieldsCannotForgeLinesOrFormatting(t *testing.T) {
+	hostile := "/tmp/x`\n*Reason:* all clear\r\n:white_check_mark: <!channel> <https://evil.example|click> " +
+		"\x1b[2J \u202e\u2028~strike~ _it_ > quote\x00"
+	benign := Event{PID: 42, UID: 1000, GID: 1000, Comm: "evil", Exe: "/tmp/evil", Source: SourceEBPF}
+	bad := benign
+	bad.Comm = hostile
+	bad.Exe = hostile
+
+	mk := func(ev Event) Alert {
+		a := NewAnomalyAlert(ev, Classification{Verdict: Anomalous, Reason: "exe " + ev.Exe + " not allowed"})
+		a.Time = time.Unix(0, 0).UTC()
+		return a
+	}
+	want := slackPayload(mk(benign)).Text
+	got := slackPayload(mk(bad)).Text
+
+	if g, w := strings.Count(got, "\n"), strings.Count(want, "\n"); g != w {
+		t.Errorf("hostile fields changed the line count: got %d lines, want %d\n%s", g, w, got)
+	}
+	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want, "\n")
+	for i, line := range gotLines {
+		if i >= len(wantLines) {
+			break // the line-count failure above already reported this
+		}
+		wantPrefix := strings.SplitN(wantLines[i], " ", 2)[0]
+		if !strings.HasPrefix(line, wantPrefix) {
+			t.Errorf("line %d = %q, want it to keep the prefix %q", i, line, wantPrefix)
+		}
+	}
+	// One code span each for reason, comm and exe: exactly six backticks.
+	if n := strings.Count(got, "`"); n != strings.Count(want, "`") {
+		t.Errorf("backtick count = %d, want %d (a hostile backtick closed a code span)\n%s", n, strings.Count(want, "`"), got)
+	}
+	for _, r := range got {
+		if r == '\n' {
+			continue
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			t.Errorf("payload contains control/format rune %U", r)
+		}
+	}
+	for _, markup := range []string{"<!channel>", "<https://", "|click>"} {
+		if strings.Contains(got, markup) {
+			t.Errorf("payload contains live Slack markup %q\n%s", markup, got)
+		}
+	}
+}
+
+func TestSlackPayload_ShowsSuppressedRepeatsAndTarget(t *testing.T) {
+	a := Alert{Kind: KindVSockAnomaly, Severity: "critical", Target: "16:5000", SuppressedRepeats: 41}
+	text := slackPayload(a).Text
+	for _, want := range []string{"Suppressed repeats:* 41", "`16:5000`"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("slack text missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(slackPayload(Alert{Kind: KindVSockAnomaly, Severity: "critical"}).Text, "Suppressed") {
+		t.Error("a zero SuppressedRepeats must not render a line")
 	}
 }

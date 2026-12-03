@@ -49,6 +49,16 @@ func TestEmbeddedObject_ParsesAsValidELF(t *testing.T) {
 	if m.MaxEntries != 1<<16 {
 		t.Errorf("map max entries = %d, want %d", m.MaxEntries, 1<<16)
 	}
+
+	// drops counts failed bpf_ringbuf_reserve calls (ebpf/drops.go reads it).
+	d, ok := spec.Maps["drops"]
+	if !ok {
+		t.Fatalf("embedded object has no drops map; got %v", specMapNames(spec))
+	}
+	if d.Type != cilium.PerCPUArray || d.MaxEntries != 1 || d.KeySize != 4 || d.ValueSize != 8 {
+		t.Errorf("drops map = type %v entries %d key %d value %d, want PerCPUArray/1/4/8",
+			d.Type, d.MaxEntries, d.KeySize, d.ValueSize)
+	}
 }
 
 func specProgramNames(spec *cilium.CollectionSpec) []string {

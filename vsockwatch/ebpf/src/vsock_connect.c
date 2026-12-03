@@ -47,6 +47,7 @@
 // UAPI headers (linux/bpf.h, linux/types.h) that any build host already has.
 #define SEC(name) __attribute__((section(name), used))
 #define __uint(name, val) int (*name)[val]
+#define __type(name, val) typeof(val) *name
 
 // Generic eBPF helpers, declared directly against the stable numeric helper
 // IDs in enum bpf_func_id (linux/bpf.h) — the same technique used by the
@@ -60,6 +61,8 @@ static __u64 (*bpf_get_current_uid_gid)(void) = (void *)BPF_FUNC_get_current_uid
 static long (*bpf_get_current_comm)(void *buf, __u32 size_of_buf) =
     (void *)BPF_FUNC_get_current_comm;
 static __u64 (*bpf_get_current_cgroup_id)(void) = (void *)BPF_FUNC_get_current_cgroup_id;
+static void *(*bpf_map_lookup_elem)(void *map, const void *key) =
+    (void *)BPF_FUNC_map_lookup_elem;
 static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) =
     (void *)BPF_FUNC_ringbuf_reserve;
 static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)BPF_FUNC_ringbuf_submit;
@@ -142,6 +145,17 @@ struct {
     __uint(max_entries, 1 << 16);
 } events SEC(".maps");
 
+// drops counts events lost because bpf_ringbuf_reserve failed (ring buffer
+// full): the kernel discards them with no signal to userspace, which is a
+// detection blind spot. One per-CPU u64 at key 0; the Go side sums the CPUs
+// and raises a tamper-class alert on any increase (ebpf/drops.go).
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, __u64);
+    __uint(max_entries, 1);
+} drops SEC(".maps");
+
 SEC("tracepoint/syscalls/sys_enter_connect")
 int handle_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
     const void *uservaddr = (const void *)ctx->args[1];
@@ -180,7 +194,14 @@ int handle_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
 
     struct vsock_connect_event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
     if (!ev) {
-        return 0; // ring buffer full; drop rather than block the caller
+        // Ring buffer full: drop rather than block the caller, but count it so
+        // userspace can report the blind spot instead of losing it silently.
+        __u32 zero = 0;
+        __u64 *dropped = bpf_map_lookup_elem(&drops, &zero);
+        if (dropped) {
+            __sync_fetch_and_add(dropped, 1);
+        }
+        return 0;
     }
 
     __u64 pid_tgid = bpf_get_current_pid_tgid();

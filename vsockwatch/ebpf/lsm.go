@@ -167,6 +167,9 @@ type LSMGuard struct {
 	// the mode unchanged — deliberately fail-safe, never guessed. See
 	// readEnforceOverride.
 	EnforceStatePath string
+	// DropPollInterval is how often the kernel-side ring-buffer drop counter
+	// is read (default 5s); see drops.go.
+	DropPollInterval time.Duration
 
 	// enforceActive is a Go-side snapshot of the enforce mode this process
 	// itself last wrote to lsm_mode — read by the ring buffer consumer loop
@@ -176,6 +179,13 @@ type LSMGuard struct {
 	// observing it is a negligible, documented approximation, not a
 	// correctness bug.
 	enforceActive atomic.Bool
+
+	// pinnedCgroup is the slice cgroup ID Run seeded into the kernel policy:
+	// the id every in-kernel mismatch was decided against.
+	pinnedCgroup atomic.Uint64
+	// sliceCgroupID re-resolves the API slice's cgroup ID right now. Run sets
+	// it; tests inject it.
+	sliceCgroupID func() (uint64, error)
 }
 
 // Run loads and attaches the LSM program, seeds its policy maps (resolving
@@ -233,11 +243,27 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 		return fmt.Errorf("vsockwatch/ebpf: embedded LSM object has no lsm_events ring buffer map")
 	}
 
+	dropsMap, ok := coll.Maps["drops"]
+	if !ok {
+		return fmt.Errorf("vsockwatch/ebpf: embedded LSM object has no drops map")
+	}
+
 	reader, err := ringbuf.NewReader(eventsMap)
 	if err != nil {
 		return fmt.Errorf("vsockwatch/ebpf: opening LSM ring buffer reader: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
+
+	// Joined before coll.Close (deferred earlier, so it runs later): the
+	// monitor reads dropsMap and must not outlive it.
+	dropCtx, stopDrops := context.WithCancel(ctx)
+	var dropWG sync.WaitGroup
+	defer func() {
+		stopDrops()
+		dropWG.Wait()
+	}()
+	dm := &dropMonitor{read: perCPUDropCounter(dropsMap), program: "lsm", shipper: g.Shipper}
+	dropWG.Go(func() { dm.run(dropCtx, g.DropPollInterval) })
 
 	pw := &lsmMapWriter{policy: policyMap, activeSlot: activeSlotMap, mode: modeMap}
 
@@ -276,6 +302,14 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 	}
 	if err := seedInitialPolicy(pw, cg, level); err != nil {
 		return err
+	}
+	g.pinnedCgroup.Store(cg)
+	if g.sliceCgroupID == nil {
+		slicePath, _, perr := vsockwatch.SliceCgroupPath(g.Allowlist.CgroupRoot, g.APISlice)
+		if perr != nil {
+			return perr // unreachable: resolveAPISliceCgroup just parsed the same inputs
+		}
+		g.sliceCgroupID = func() (uint64, error) { return vsockwatch.StatCgroupID(slicePath) }
 	}
 
 	pollInterval := g.PollInterval
@@ -370,12 +404,61 @@ func (g *LSMGuard) consume(ctx context.Context, reader ringReader, pw policyMapW
 		}
 
 		if denied && g.Blocker != nil {
-			if err := g.Blocker.Block(ctx, ev); err != nil {
-				slog.Error("vsockwatch.lsm.block.failed", "pid", ev.PID, "uid", ev.UID, "exe", ev.Exe, "error", err)
-			} else {
-				slog.Error("vsockwatch.lsm.block.killed", "pid", ev.PID, "uid", ev.UID, "exe", ev.Exe)
-			}
+			g.maybeBlock(ctx, ev, cls)
 		}
+	}
+}
+
+// maybeBlock runs the opt-in reactive kill for an event the gate denied --
+// but only when every condition that makes it safe holds. The kernel decision
+// that produced this event is a bare cgroup comparison against the slice id
+// pinned at startup, so it says nothing about the process's identity and can
+// be plain wrong:
+//
+//   - the detective classification must be Blockworthy (confirmed Anomalous:
+//     wrong exe or uid). Indeterminate -- exe and uid match, only the cgroup
+//     disagrees -- is exactly what the legitimate ssh-cert-api looks like when
+//     the pin is off, and killing it is a signing outage (see
+//     Verdict.Blockworthy);
+//   - the slice's cgroup id is re-resolved NOW and must still equal the pinned
+//     one. If the slice was recreated since startup (systemctl stop/start of
+//     the slice, a manual cgroup rmdir) the pin is stale, every process
+//     including the real API mismatches, and the "mismatch" proves nothing;
+//   - the event's own reported ancestor id must differ from that fresh id: a
+//     process already inside the current slice is not an intruder.
+//
+// Any doubt (resolution failure, no resolver) means no kill: the alert has
+// already shipped, and a missed kill is recoverable where a wrong one is not.
+func (g *LSMGuard) maybeBlock(ctx context.Context, ev vsockwatch.Event, cls vsockwatch.Classification) {
+	skip := func(why string, attrs ...any) {
+		slog.Warn("vsockwatch.lsm.block.skipped",
+			append([]any{"reason", why, "pid", ev.PID, "uid", ev.UID, "exe", ev.Exe}, attrs...)...)
+	}
+	if !cls.Verdict.Blockworthy() {
+		skip("verdict_not_blockworthy", "verdict", cls.Verdict.String())
+		return
+	}
+	if g.sliceCgroupID == nil {
+		skip("slice_cgroup_not_resolvable")
+		return
+	}
+	current, err := g.sliceCgroupID()
+	if err != nil {
+		skip("slice_cgroup_resolve_failed", "error", err)
+		return
+	}
+	if pinned := g.pinnedCgroup.Load(); current != pinned {
+		skip("stale_slice_pin", "pinned_cgroup_id", pinned, "current_cgroup_id", current)
+		return
+	}
+	if ev.CgroupID == current {
+		skip("process_inside_current_slice", "cgroup_id", current)
+		return
+	}
+	if err := g.Blocker.Block(ctx, ev); err != nil {
+		slog.Error("vsockwatch.lsm.block.failed", "pid", ev.PID, "uid", ev.UID, "exe", ev.Exe, "error", err)
+	} else {
+		slog.Error("vsockwatch.lsm.block.killed", "pid", ev.PID, "uid", ev.UID, "exe", ev.Exe)
 	}
 }
 

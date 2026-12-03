@@ -219,6 +219,18 @@ struct {
     __uint(max_entries, 1 << 16);
 } lsm_events SEC(".maps");
 
+// drops counts would-deny events lost because bpf_ringbuf_reserve failed on
+// lsm_events (ring buffer full). The connect() decision itself is unaffected
+// (enforce mode still denies), but the alert for it is gone, so userspace sums
+// this per-CPU u64 (key 0) and raises a tamper-class alert on any increase
+// (ebpf/drops.go). Same shape as vsock_connect.c's drops map.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, __u64);
+    __uint(max_entries, 1);
+} drops SEC(".maps");
+
 // ctx is the raw argument array the LSM trampoline actually provides — see
 // the file header's "CALLING CONVENTION" note. security_socket_connect's
 // real signature is (struct socket *sock, struct sockaddr *address, int
@@ -303,6 +315,11 @@ int cerberus_lsm_check_connect(unsigned long long *ctx) {
             ev->cgroup_id = cgroup_id;
             bpf_get_current_comm(&ev->comm, sizeof(ev->comm));
             bpf_ringbuf_submit(ev, 0);
+        } else {
+            __u64 *dropped = bpf_map_lookup_elem(&drops, &zero);
+            if (dropped) {
+                __sync_fetch_and_add(dropped, 1);
+            }
         }
     }
 
