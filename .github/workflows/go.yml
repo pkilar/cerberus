@@ -182,3 +182,9 @@ jobs:
 
       - name: cssh renewal bridge tests (zsh)
         run: zsh tests/cssh_renewal_bridge_test.sh
+
+      - name: cssh secrets-off-argv tests (bash)
+        run: bash tests/cssh_secrets_argv_test.sh
+
+      - name: cssh secrets-off-argv tests (zsh)
+        run: zsh tests/cssh_secrets_argv_test.sh

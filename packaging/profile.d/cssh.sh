@@ -120,6 +120,26 @@
 # They are only invoked when the caller opts into OIDC (CSSH_AUTH=oidc / --oauth)
 # AND a fresh certificate is actually needed.
 
+# _cssh_curl_cfg prints one line of curl config-file syntax, `OPTION = "VALUE"`,
+# for feeding to `curl -K -` on a pipe. This is how cssh gives curl anything
+# secret (bearer tokens, refresh tokens, client secrets, device codes): a
+# credential on curl's command line is readable by every local user in
+# /proc/<pid>/cmdline while curl runs, whereas a pipe fed by the shell's own
+# printf builtin never appears in any argv. Do not replace the pipe with a temp
+# file; secrets must not touch disk here.
+#   $1 = curl option name without dashes (header, data-urlencode)   $2 = value
+# Inside the double quotes curl treats backslash as an escape, so backslash and
+# double quote are escaped. A control character (above all a line break) is
+# refused rather than escaped: it could end the value early and smuggle further
+# options into the config. Returns 1, printing nothing, for such a value.
+_cssh_curl_cfg() {
+    local _opt="$1" _val="$2"
+    case "$_val" in
+        *[[:cntrl:]]*) return 1 ;;
+    esac
+    printf '%s = "%s"\n' "$_opt" "$(printf '%s' "$_val" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
 # _cssh_oidc_store persists an OAuth token-endpoint response to the on-disk cache
 # (mode 0600) and prints the token to send (per CSSH_OIDC_TOKEN) to stdout.
 #   $1 = path to the token-endpoint JSON response
@@ -135,13 +155,11 @@ _cssh_oidc_store() {
     local _dir="${XDG_CACHE_HOME:-$HOME/.cache}/cerberus"
     local _file="$_dir/oidc-token.json"
 
-    local _at _it _rt _exp_in _now _expiry _send
+    local _at _it _exp_in _now _expiry _send
     _at=$(jq -r '.access_token // empty' "$_resp" 2>/dev/null)
     _it=$(jq -r '.id_token // empty' "$_resp" 2>/dev/null)
-    _rt=$(jq -r '.refresh_token // empty' "$_resp" 2>/dev/null)
     _exp_in=$(jq -r '.expires_in // empty' "$_resp" 2>/dev/null)
     case "$_exp_in" in ''|*[!0-9]*) _exp_in=300 ;; esac
-    [ -n "$_rt" ] || _rt="$_fallback_refresh"
     _now=$(date +%s); _expiry=$((_now + _exp_in))
 
     if [ "$_want" = id ]; then _send="$_it"; else _send="$_at"; fi
@@ -156,10 +174,17 @@ _cssh_oidc_store() {
     [ -d "$_dir" ] || { mkdir -p "$_dir" 2>/dev/null && chmod 700 "$_dir" 2>/dev/null; }
     local _tmp
     if _tmp=$(mktemp "${_file}.XXXXXX" 2>/dev/null); then
-        if jq -nc \
+        # The tokens are read from the response file and the fallback refresh
+        # token comes through the environment, never as --arg: jq's argv is
+        # world-readable in /proc/<pid>/cmdline, its environment is not.
+        if _CSSH_FALLBACK_RT="$_fallback_refresh" jq -c \
             --arg iss "$_issuer" --arg cid "$_cid" --arg aud "$_aud" --arg scope "$_scope" \
-            --arg at "$_at" --arg it "$_it" --arg rt "$_rt" --argjson exp "$_expiry" \
-            '{issuer:$iss, client_id:$cid, audience:$aud, scope:$scope, access_token:$at, id_token:$it, refresh_token:$rt, expiry:$exp}' \
+            --argjson exp "$_expiry" \
+            '(.refresh_token // "") as $r
+             | {issuer:$iss, client_id:$cid, audience:$aud, scope:$scope,
+                access_token:(.access_token // ""), id_token:(.id_token // ""),
+                refresh_token:(if $r != "" then $r else ($ENV._CSSH_FALLBACK_RT // "") end),
+                expiry:$exp}' "$_resp" \
             >| "$_tmp" 2>/dev/null
         then
             chmod 600 "$_tmp" 2>/dev/null
@@ -201,6 +226,10 @@ _cssh_oidc_token() {
     local _dir="${XDG_CACHE_HOME:-$HOME/.cache}/cerberus"
     local _file="$_dir/oidc-token.json"
     local _now _tmp _code _cached_refresh="" _match=0
+    # Declared once, up here: zsh prints the value of a variable that is re-declared
+    # with a bare `local` inside a loop, which would land on this function's stdout
+    # (the token) on every poll after the first.
+    local _cfg _dcfg _pcfg _err
     _now=$(date +%s)
 
     # Cache is reusable only when issuer/client/audience/scope all still match.
@@ -251,16 +280,19 @@ _cssh_oidc_token() {
     # 2) Silent refresh, when we hold a cached refresh token.
     if [ -n "$_cached_refresh" ]; then
         printf 'cssh: refreshing OIDC token...\n' >&2
+        # The request body travels as a curl config on stdin (see _cssh_curl_cfg).
+        _cfg=$(
+            _cssh_curl_cfg data-urlencode "grant_type=refresh_token" || exit 1
+            _cssh_curl_cfg data-urlencode "client_id=$_cid" || exit 1
+            _cssh_curl_cfg data-urlencode "refresh_token=$_cached_refresh" || exit 1
+            _cssh_curl_cfg data-urlencode "scope=$_scope" || exit 1
+            if [ -n "$_aud" ]; then _cssh_curl_cfg data-urlencode "audience=$_aud" || exit 1; fi
+            if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
+        ) || { printf 'cssh: OIDC refresh request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error -o "$_tmp" -w '%{http_code}' \
-                --data-urlencode "grant_type=refresh_token" \
-                --data-urlencode "client_id=$_cid" \
-                --data-urlencode "refresh_token=$_cached_refresh" \
-                --data-urlencode "scope=$_scope"
-            [ -n "$_aud" ] && set -- "$@" --data-urlencode "audience=$_aud"
-            [ -n "$_secret" ] && set -- "$@" --data-urlencode "client_secret=$_secret"
+            set -- --silent --show-error -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
-            curl "$@" "$_tok_ep"
+            printf '%s\n' "$_cfg" | curl "$@" "$_tok_ep"
         )
         if [ "$_code" = 200 ]; then
             local _out; _out=$(_cssh_oidc_store "$_tmp" "$_cached_refresh"); local _rc=$?
@@ -272,14 +304,16 @@ _cssh_oidc_token() {
     fi
 
     # 3) Device Authorization Grant.
+    _dcfg=$(
+        _cssh_curl_cfg data-urlencode "client_id=$_cid" || exit 1
+        _cssh_curl_cfg data-urlencode "scope=$_scope" || exit 1
+        if [ -n "$_aud" ]; then _cssh_curl_cfg data-urlencode "audience=$_aud" || exit 1; fi
+        if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
+    ) || { printf 'cssh: device authorization request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
     _code=$(
-        set -- --silent --show-error -o "$_tmp" -w '%{http_code}' \
-            --data-urlencode "client_id=$_cid" \
-            --data-urlencode "scope=$_scope"
-        [ -n "$_aud" ] && set -- "$@" --data-urlencode "audience=$_aud"
-        [ -n "$_secret" ] && set -- "$@" --data-urlencode "client_secret=$_secret"
+        set -- --silent --show-error -o "$_tmp" -w '%{http_code}' -K -
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
-        curl "$@" "$_dev_ep"
+        printf '%s\n' "$_dcfg" | curl "$@" "$_dev_ep"
     )
     if [ "$_code" != 200 ]; then
         local _e; _e=$(jq -r '.error_description // .error // empty' "$_tmp" 2>/dev/null)
@@ -322,14 +356,16 @@ _cssh_oidc_token() {
             printf 'cssh: device code expired before authorization; run cssh --oauth again\n' >&2
             rm -f "$_tmp"; return 1
         fi
+        _pcfg=$(
+            _cssh_curl_cfg data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:device_code" || exit 1
+            _cssh_curl_cfg data-urlencode "device_code=$_device_code" || exit 1
+            _cssh_curl_cfg data-urlencode "client_id=$_cid" || exit 1
+            if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
+        ) || { printf 'cssh: device token request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error -o "$_tmp" -w '%{http_code}' \
-                --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:device_code" \
-                --data-urlencode "device_code=$_device_code" \
-                --data-urlencode "client_id=$_cid"
-            [ -n "$_secret" ] && set -- "$@" --data-urlencode "client_secret=$_secret"
+            set -- --silent --show-error -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
-            curl "$@" "$_tok_ep"
+            printf '%s\n' "$_pcfg" | curl "$@" "$_tok_ep"
         )
         if [ "$_code" = 200 ]; then
             local _out2; _out2=$(_cssh_oidc_store "$_tmp" ""); local _rc2=$?
@@ -337,7 +373,7 @@ _cssh_oidc_token() {
             [ "$_rc2" -eq 0 ] && [ -n "$_out2" ] && { printf '%s' "$_out2"; return 0; }
             return 1
         fi
-        local _err; _err=$(jq -r '.error // empty' "$_tmp" 2>/dev/null)
+        _err=$(jq -r '.error // empty' "$_tmp" 2>/dev/null)
         case "$_err" in
             authorization_pending) : ;;
             slow_down) _interval=$((_interval + 5)) ;;
@@ -362,7 +398,7 @@ _cssh_policy_fingerprint() {
         local _tok
         _tok=$(_cssh_oidc_token 0 1 2>/dev/null) || return 0
         [ -n "$_tok" ] || return 0
-        _hdr="Authorization: Bearer $_tok"
+        _hdr=$(_cssh_curl_cfg header "Authorization: Bearer $_tok") || return 0
     else
         command -v klist >/dev/null 2>&1 || return 0
         klist -s 2>/dev/null || return 0
@@ -373,11 +409,11 @@ _cssh_policy_fingerprint() {
         set -- --silent --max-time 5 -o "$_resp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         if [ -n "$_hdr" ]; then
-            set -- "$@" -H "$_hdr"
+            set -- "$@" -K -
         else
             set -- "$@" --negotiate -u :
         fi
-        curl "$@" "${_url%/}/policy" 2>/dev/null
+        printf '%s\n' "$_hdr" | curl "$@" "${_url%/}/policy" 2>/dev/null
     )
     if [ "$_code" = 200 ]; then
         jq -r '.policy_fingerprint // empty' < "$_resp" 2>/dev/null
@@ -808,7 +844,18 @@ EOF
         # `set --` runs in the $(...) subshell, so cssh's own positional args
         # (the ssh command line) are left intact. A rejected OIDC token (401) may
         # be stale/expired-early, so refresh once and retry the request.
+        # The bearer token goes to curl as a config line on stdin, never as a
+        # -H argument (see _cssh_curl_cfg).
+        local auth_cfg=""
         while :; do
+            if [ -n "$auth_header" ]; then
+                auth_cfg=$(_cssh_curl_cfg header "Authorization: $auth_header") || {
+                    printf 'cssh: bearer token holds a control character; refusing to send it\n' >&2
+                    rm -f "$resp"
+                    unset -f _cssh_check_krb
+                    return 1
+                }
+            fi
             http_code=$(
                 set -- --silent --show-error \
                     -H 'Content-Type: application/json' \
@@ -816,11 +863,11 @@ EOF
                     -o "$resp" -w '%{http_code}'
                 [ -n "$cacert" ] && set -- "$@" --cacert "$cacert"
                 if [ -n "$auth_header" ]; then
-                    set -- "$@" -H "Authorization: $auth_header"
+                    set -- "$@" -K -
                 else
                     set -- "$@" --negotiate -u :
                 fi
-                curl "$@" "${cerberus_url%/}/sign"
+                printf '%s\n' "$auth_cfg" | curl "$@" "${cerberus_url%/}/sign"
             )
             curl_rc=$?
             if [ "$auth_mode" = oidc ] && [ "$curl_rc" -eq 0 ] && [ "$http_code" = 401 ] && [ "$sign_try" -eq 0 ]; then
