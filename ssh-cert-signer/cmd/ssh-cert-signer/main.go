@@ -137,22 +137,27 @@ func (g *keyLoadGate) loadDirect(signer ssh.Signer) error {
 
 // completeLoad installs the CA signer produced by install, but only if a
 // BeginKeyLoad armed the load. install (the CMS decrypt + signer parse) runs
-// under the gate so concurrent CompleteKeyLoads serialize. A failed install
-// leaves the load armed so a transient relay failure can be retried without
-// re-driving BeginKeyLoad. If a signer is already installed, a re-load of the
-// SAME key is accepted idempotently (legitimate host restart) and a DIFFERENT
-// key is refused (host-driven swap) — the live CA never changes after first load.
+// under the gate so concurrent CompleteKeyLoads serialize. Every CompleteKeyLoad
+// that gets past the arm check DISARMS the gate, success or failure: a failed
+// Complete needs a fresh BeginKeyLoad before the next attempt. This is one half of
+// the CBC padding-oracle defence (the other is the single-use attestation RSA key):
+// a host must not be able to replay forged envelopes against one armed load. The
+// real host never retries Complete without a new Begin (a startup failure is fatal
+// and systemd restarts the whole handshake), so nothing legitimate is lost.
+// If a signer is already installed, a re-load of the SAME key is accepted
+// idempotently (legitimate host restart) and a DIFFERENT key is refused
+// (host-driven swap) — the live CA never changes after first load.
 func (g *keyLoadGate) completeLoad(install func() (ssh.Signer, error)) (ssh.Signer, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if !g.armed {
 		return nil, errCompleteWithoutBegin
 	}
+	g.armed = false // disarm before install: every outcome, including a failure, needs a new Begin
 	signer, err := install()
 	if err != nil {
-		return nil, err // leave armed: a transient relay failure can be retried
+		return nil, err
 	}
-	g.armed = false
 	if cur := caSigner.Load(); cur != nil {
 		if !samePublicKey(*cur, signer) {
 			return nil, errCompleteDifferentKey

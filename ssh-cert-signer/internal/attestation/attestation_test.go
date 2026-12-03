@@ -172,13 +172,21 @@ func buildCMSEnvelope(tb testing.TB, pub *rsa.PublicKey, plaintext []byte, form 
 	return tlv(0x30, cat(envOID, ed0))
 }
 
+// fixedKeyProvider returns a Provider whose key rotation hands back the same
+// key. Production rotates to a fresh RSA key after every decrypt; tests that
+// reuse one provider (and one pre-built key) across many inputs, and the fuzz
+// target, would otherwise pay an RSA-2048 keygen per input.
+func fixedKeyProvider(key *rsa.PrivateKey) *Provider {
+	return &Provider{rsaKey: key, newKey: func() (*rsa.PrivateKey, error) { return key, nil }}
+}
+
 func TestDecryptCMSEnvelope_RoundTrip(t *testing.T) {
 	t.Parallel()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Provider{rsaKey: key}
+	p := fixedKeyProvider(key)
 
 	tests := []struct {
 		name      string
@@ -235,7 +243,7 @@ func TestDecryptCMSEnvelope_MalformedInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Provider{rsaKey: key}
+	p := fixedKeyProvider(key)
 
 	validButNotCMS := mustMarshal(t, 42)
 	tests := map[string][]byte{
@@ -263,7 +271,7 @@ func TestDecryptCMSEnvelope_Truncated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Provider{rsaKey: key}
+	p := fixedKeyProvider(key)
 	envelope := buildCMSEnvelope(t, &key.PublicKey, []byte("hello"), formDER)
 
 	for cut := 1; cut < len(envelope); cut += 23 {
@@ -285,7 +293,7 @@ func FuzzDecryptCMSEnvelope(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	p := &Provider{rsaKey: key}
+	p := fixedKeyProvider(key)
 
 	f.Add(buildCMSEnvelope(f, &key.PublicKey, []byte("seed"), formDER))
 	f.Add(buildCMSEnvelope(f, &key.PublicKey, []byte("seed"), formBERIndefinite))

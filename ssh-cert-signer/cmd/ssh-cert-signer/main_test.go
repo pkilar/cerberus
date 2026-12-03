@@ -668,28 +668,42 @@ func TestKeyLoadGate_LoadDirect(t *testing.T) {
 	}
 }
 
-// TestKeyLoadGate_FailedCompleteStaysArmed verifies a transient install failure
-// (e.g. a dropped KMS relay) leaves the load armed so the host can retry
-// CompleteKeyLoad without re-driving BeginKeyLoad.
-func TestKeyLoadGate_FailedCompleteStaysArmed(t *testing.T) {
+// TestKeyLoadGate_FailedCompleteDisarms verifies that a failed install disarms the
+// gate: the host must drive a fresh BeginKeyLoad before it may submit another
+// CompleteKeyLoad. Leaving the load armed after a failure would let a compromised
+// host replay forged envelopes against the same attestation key (CBC padding
+// oracle); the real host never retries Complete without a new Begin anyway
+// (a startup failure is fatal and systemd restarts the whole handshake).
+func TestKeyLoadGate_FailedCompleteDisarms(t *testing.T) {
 	resetCASigner(t)
 	var g keyLoadGate
 	g.arm()
 	if _, err := g.completeLoad(func() (ssh.Signer, error) {
-		return nil, fmt.Errorf("transient relay failure")
+		return nil, fmt.Errorf("envelope rejected")
 	}); err == nil {
 		t.Fatal("want install error to propagate")
 	}
 	if caSigner.Load() != nil {
 		t.Fatal("failed install must not install a signer")
 	}
-	// Retry succeeds without a new arm.
+
+	// A second Complete without a new Begin is refused before install runs.
+	_, err := g.completeLoad(func() (ssh.Signer, error) {
+		t.Fatal("install must not run after a failed Complete disarmed the gate")
+		return nil, nil
+	})
+	if !errors.Is(err, errCompleteWithoutBegin) {
+		t.Fatalf("want errCompleteWithoutBegin after a failed Complete, got %v", err)
+	}
+
+	// A fresh Begin re-arms and the retry then succeeds.
 	want := freshTestSigner(t)
+	g.arm()
 	if _, err := g.completeLoad(func() (ssh.Signer, error) { return want, nil }); err != nil {
-		t.Fatalf("retry completeLoad should succeed while still armed, got %v", err)
+		t.Fatalf("Complete after a fresh Begin should succeed, got %v", err)
 	}
 	if got := caSigner.Load(); got == nil || !samePublicKey(*got, want) {
-		t.Error("retry should install the signer")
+		t.Error("retry after re-arm should install the signer")
 	}
 }
 

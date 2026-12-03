@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"sync"
 
 	"github.com/pkilar/nitro-enclaves-sdk-go/crypto/cms"
 	"github.com/pkilar/nitro-enclaves-sdk-go/nsm"
@@ -25,12 +26,26 @@ import (
 // arbitrary bytes in place of a legitimate KMS response.
 const maxCMSEnvelopeBytes = 64 * 1024
 
+// attestationKeyBits is the RSA modulus size of the attestation key. KMS's
+// RecipientInfo uses RSAES_OAEP_SHA_256 with a 2048-bit key.
+const attestationKeyBits = 2048
+
 // Provider wraps NSM attestation document generation and CMS envelope decryption.
 // If the NSM device is not available (outside an enclave), all operations
 // gracefully return nil/false so callers can fall back to standard KMS Decrypt.
+//
+// The attestation RSA key is single-use. KMS encrypts the CA key under AES-256-CBC
+// with no MAC, so any caller who can submit envelopes for a reusable RSA key and
+// tell "bad padding" from "good padding" can decrypt the content key's payload
+// one byte at a time (a CBC padding oracle). Every DecryptCMSEnvelope call
+// therefore consumes the key and replaces it with a freshly generated one, so a
+// forged envelope is only ever tried once against any key.
 type Provider struct {
 	session *nsm.Session
-	rsaKey  *rsa.PrivateKey
+
+	mu     sync.Mutex                      // guards rsaKey; held across a decrypt so rotation is atomic with it
+	rsaKey *rsa.PrivateKey                 // nil once a rotation failed: the provider then fails closed
+	newKey func() (*rsa.PrivateKey, error) // nil means a fresh RSA-2048 key; tests inject cheaper sources
 }
 
 // NewProvider creates an attestation Provider. It attempts to open the NSM
@@ -44,7 +59,7 @@ func NewProvider() *Provider {
 		return &Provider{}
 	}
 
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := generateAttestationKey()
 	if err != nil {
 		_ = sess.Close()
 		log.Printf("Failed to generate RSA keypair for attestation: %v", err)
@@ -54,24 +69,64 @@ func NewProvider() *Provider {
 	return &Provider{session: sess, rsaKey: key}
 }
 
+func generateAttestationKey() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, attestationKeyBits)
+}
+
+// currentKey returns the key the next decrypt will use, or nil.
+func (p *Provider) currentKey() *rsa.PrivateKey {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rsaKey
+}
+
+// rotateLocked drops the current key and installs a fresh one. The caller holds
+// p.mu. If a replacement cannot be generated the provider is left without a key,
+// so the nil-key checks in GenerateAttestationDoc and DecryptCMSEnvelope make
+// every later Begin/Complete fail closed instead of reusing a consumed key. Go
+// cannot reliably zeroize the old key; dropping the reference is all we do.
+func (p *Provider) rotateLocked() {
+	p.rsaKey = nil
+	gen := p.newKey
+	if gen == nil {
+		gen = generateAttestationKey
+	}
+	key, err := gen()
+	if err == nil && key == nil {
+		err = errors.New("key generator returned no key")
+	}
+	if err != nil {
+		slog.Error("attestation.key.rotate_failed",
+			"error", err,
+			"detail", "attestation key unavailable; the provider fails closed until the enclave restarts")
+		return
+	}
+	p.rsaKey = key
+}
+
 // IsAvailable returns true if the provider has an active NSM session and
 // can generate attestation documents.
 func (p *Provider) IsAvailable() bool {
-	return p != nil && p.session != nil && p.rsaKey != nil
+	return p != nil && p.session != nil && p.currentKey() != nil
 }
 
 // errNoAttestationDocument reports an NSM reply without an attestation document.
 var errNoAttestationDocument = errors.New("NSM did not return an attestation document")
 
 // GenerateAttestationDoc requests an attestation document from the NSM device.
-// The document includes the provider's RSA public key so that KMS can encrypt
-// the response plaintext under it.
+// The document includes the provider's current RSA public key so that KMS can
+// encrypt the response plaintext under it. That key serves exactly one
+// DecryptCMSEnvelope call.
 func (p *Provider) GenerateAttestationDoc() ([]byte, error) {
-	if !p.IsAvailable() {
+	if p == nil || p.session == nil {
+		return nil, errors.New("attestation not available")
+	}
+	key := p.currentKey()
+	if key == nil {
 		return nil, errors.New("attestation not available")
 	}
 
-	pubKeyDER, err := x509.MarshalPKIXPublicKey(&p.rsaKey.PublicKey)
+	pubKeyDER, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal RSA public key: %w", err)
 	}
@@ -102,13 +157,32 @@ func (p *Provider) GenerateAttestationDoc() ([]byte, error) {
 // which performs a BER→DER pass and concatenates constructed OCTET STRINGs
 // before unmarshaling — the same path AWS's reference implementations take.
 //
+// Every call that finds a key consumes it: before returning, whatever the
+// outcome (success, error, the size-limit rejection or a recovered panic), the
+// key is replaced with a freshly generated one. The envelope is AES-CBC with no
+// MAC, so a reusable key would turn the padding check into an oracle; with a
+// single-use key a forged envelope gets exactly one try and the caller learns
+// nothing it can build on. The size check sits behind the key check on purpose:
+// an oversized input burns the key too, so it is not a free probe.
+//
 // The gate is narrower than IsAvailable on purpose: decryption needs only
 // the RSA key, not the NSM session. Callers that require end-to-end
 // attestation (i.e. attestation doc generation) check IsAvailable separately.
 func (p *Provider) DecryptCMSEnvelope(data []byte) (plaintext []byte, err error) {
-	if p == nil || p.rsaKey == nil {
-		return nil, errors.New("attestation RSA key not available")
+	if p == nil {
+		return nil, errNoRSAKey
 	}
+	// p.mu is held for the whole call, so the rotation below is atomic with the
+	// decrypt: a concurrent caller sees the consumed key or its replacement,
+	// never the consumed key after this call returned.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := p.rsaKey
+	if key == nil {
+		return nil, errNoRSAKey
+	}
+	defer p.rotateLocked() // runs after the recover below, so a panic rotates too
+
 	if len(data) > maxCMSEnvelopeBytes {
 		return nil, fmt.Errorf("CMS envelope too large: %d bytes (max %d)", len(data), maxCMSEnvelopeBytes)
 	}
@@ -127,16 +201,18 @@ func (p *Provider) DecryptCMSEnvelope(data []byte) (plaintext []byte, err error)
 			slog.Error("attestation.cms.parser_panic",
 				"panic", fmt.Sprintf("%v", r),
 				"input_len", len(data))
-			err = fmt.Errorf("CMS envelope parser panicked on input: %v", r)
+			plaintext, err = nil, fmt.Errorf("CMS envelope parser panicked on input: %v", r)
 		}
 	}()
 
-	plaintext, err = cms.DecryptEnvelopedKey(p.rsaKey, data)
+	plaintext, err = cms.DecryptEnvelopedKey(key, data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt CMS envelope: %w", err)
 	}
 	return plaintext, nil
 }
+
+var errNoRSAKey = errors.New("attestation RSA key not available")
 
 // Close releases the NSM session.
 func (p *Provider) Close() {

@@ -84,6 +84,13 @@ func BeginKeyLoad(ctx context.Context, attestProvider *attestation.Provider) (*B
 	return &BeginKeyLoadResult{Signer: signer}, nil
 }
 
+// envelopeDecrypter is the part of *attestation.Provider that CompleteKeyLoad
+// needs; it is an interface so tests can drive the error handling below with
+// real CMS envelopes, which a Provider cannot be built around from this package.
+type envelopeDecrypter interface {
+	DecryptCMSEnvelope(data []byte) ([]byte, error)
+}
+
 // CompleteKeyLoad finishes the host-mediated key load by decrypting the CMS
 // envelope that KMS returned as CiphertextForRecipient. Only reached in the
 // production attested path; requires a live attestation provider.
@@ -91,18 +98,43 @@ func CompleteKeyLoad(ctx context.Context, attestProvider *attestation.Provider, 
 	if attestProvider == nil || !attestProvider.IsAvailable() {
 		return nil, errors.New("cannot complete key load without an available attestation provider")
 	}
-	plaintextKey, err := attestProvider.DecryptCMSEnvelope(ciphertextForRecipient)
+	return completeKeyLoad(ctx, attestProvider, ciphertextForRecipient)
+}
+
+// errEnvelopeRejected is the only thing the host learns when the relayed
+// CiphertextForRecipient does not turn into a CA private key. The envelope is
+// AES-CBC with no MAC, so distinguishing "bad padding" from "padding fine,
+// plaintext is not a key" would hand a compromised host a padding oracle.
+// Every failure between receiving the envelope and having a parsed key — CMS
+// parse, RSA unwrap, padding, a parser panic, key parse — maps to this one
+// error; the detail goes to the enclave log only.
+var errEnvelopeRejected = errors.New("CiphertextForRecipient rejected: could not decrypt it into a CA private key")
+
+func completeKeyLoad(ctx context.Context, d envelopeDecrypter, ciphertextForRecipient []byte) (ssh.Signer, error) {
+	plaintextKey, err := d.DecryptCMSEnvelope(ciphertextForRecipient)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt CiphertextForRecipient: %w", err)
+		return nil, rejectEnvelope(ctx, err)
 	}
 	// Best-effort zero of the plaintext once parsing has copied it out.
 	defer clear(plaintextKey)
 	signer, err := parseCASigner(ctx, plaintextKey)
+	if errors.Is(err, errParsePrivateKey) {
+		return nil, rejectEnvelope(ctx, err)
+	}
 	if err != nil {
+		// A pin mismatch or unreadable pin file. These only occur after a
+		// successful decrypt and parse, and operators need them verbatim.
 		return nil, err
 	}
 	slog.InfoContext(ctx, "loadkey.complete.attested")
 	return signer, nil
+}
+
+// rejectEnvelope logs the real cause inside the enclave and returns the uniform
+// host-visible error.
+func rejectEnvelope(ctx context.Context, cause error) error {
+	slog.WarnContext(ctx, "loadkey.complete.envelope_rejected", "error", cause)
+	return errEnvelopeRejected
 }
 
 // readEncryptedCAKey reads the KMS-encrypted CA key from CA_KEY_FILE_PATH.
@@ -136,6 +168,9 @@ func decryptDirect(ctx context.Context, encryptedKeyBytes []byte) (ssh.Signer, e
 	return parseCASigner(ctx, out.Plaintext)
 }
 
+// errParsePrivateKey marks a decrypted blob that is not a usable private key.
+var errParsePrivateKey = errors.New("failed to parse decrypted private key")
+
 // parseCASigner parses the decrypted PEM private key into an ssh.Signer and, if
 // CA_PUBLIC_KEY_PATH is set, verifies the resulting public key against the pinned
 // CA public key baked into the (PCR0-measured) enclave image. The pin is opt-in
@@ -147,7 +182,7 @@ func parseCASigner(ctx context.Context, plaintextKey []byte) (ssh.Signer, error)
 	logging.DebugContext(ctx, "Parsing decrypted CA private key (%d bytes)", len(plaintextKey))
 	signer, err := ssh.ParsePrivateKey(plaintextKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse decrypted private key: %w", err)
+		return nil, fmt.Errorf("%w: %w", errParsePrivateKey, err)
 	}
 	if err := verifyPinnedCAPublicKey(ctx, signer); err != nil {
 		return nil, err
