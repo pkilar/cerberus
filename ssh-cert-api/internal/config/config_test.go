@@ -305,6 +305,101 @@ groups:
 	}
 }
 
+// strictBase is a valid config; the strict-decoding tests splice one defect
+// into it so nothing else can be what rejects the file (Rule 11).
+const strictBase = `
+keytab_path: "/etc/keytab/test.keytab"
+groups:
+  admin:
+    members:
+      - admin@example.com
+    certificate_rules:
+      validity: "24h"
+      allowed_principals:
+        - admin
+`
+
+func writeConfigFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+// TestLoadConfig_StrictDecoding pins that a misspelled key is a load error that
+// names the key. yaml.Unmarshal ignores unknown keys, so a typo in a security
+// setting (critical_options, self_principal.deny) would silently drop the
+// restriction.
+func TestLoadConfig_StrictDecoding(t *testing.T) {
+	if _, err := LoadConfig(writeConfigFile(t, strictBase)); err != nil {
+		t.Fatalf("strictBase must load: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "critical_option typo drops a restriction",
+			yaml: strictBase + `      critical_option:
+        source-address: "10.0.0.0/8"
+`,
+			wantErr: "critical_option",
+		},
+		{
+			name: "deny_list typo under self_principal",
+			yaml: strictBase + `self_principal:
+  enabled: true
+  realms: [EXAMPLE.COM]
+  certificate_rules:
+    validity: "1h"
+  deny_list: [root]
+`,
+			wantErr: "deny_list",
+		},
+		{
+			name:    "unknown top-level key",
+			yaml:    strictBase + "strip_realm: [EXAMPLE.COM]\n",
+			wantErr: "strip_realm",
+		},
+		{
+			name:    "second document",
+			yaml:    strictBase + "---\n" + strictBase,
+			wantErr: "multiple YAML documents",
+		},
+		{
+			name:    "empty file",
+			yaml:    "",
+			wantErr: "empty",
+		},
+		{
+			name:    "comment-only file",
+			yaml:    "# nothing here\n",
+			wantErr: "empty",
+		},
+		{
+			name: "duplicate key",
+			yaml: strictBase + `      validity: "1h"
+`,
+			wantErr: "already defined",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadConfig(writeConfigFile(t, tc.yaml))
+			if err == nil {
+				t.Fatalf("LoadConfig accepted %q", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_FileNotFound(t *testing.T) {
 	_, err := LoadConfig("/nonexistent/file.yaml")
 	if err == nil {

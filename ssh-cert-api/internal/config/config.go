@@ -4,8 +4,11 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -310,10 +313,9 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to read config file at %s: %w", path, err)
 	}
 
-	var cfg Config
-	err = yaml.Unmarshal(data, &cfg)
+	cfg, err := decodeStrict(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse YAML config: %w", err)
+		return nil, err
 	}
 
 	// Fill in defaults before validating; Validate is read-only so callers
@@ -325,6 +327,34 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// decodeStrict parses exactly one YAML document with unknown keys refused.
+// yaml.Unmarshal drops keys it does not recognise, so a typo in a security
+// setting (`critical_option:`, `deny_list:`) would load cleanly and silently
+// remove the restriction it was meant to carry. Duplicate keys are rejected by
+// the decoder itself. An empty file and a second document are refused: the
+// first because it is never a deliberate configuration, the second because
+// everything after the first document would otherwise be ignored unseen.
+func decodeStrict(data []byte) (Config, error) {
+	var cfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return Config{}, errors.New("config file is empty: it holds no YAML document")
+		}
+		return Config{}, fmt.Errorf("failed to parse YAML config: %w", err)
+	}
+	var extra yaml.Node
+	switch err := dec.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+	case err != nil:
+		return Config{}, fmt.Errorf("failed to parse YAML config after the first document: %w", err)
+	default:
+		return Config{}, errors.New("config file holds multiple YAML documents; only the first would be read, so the rest is refused")
+	}
+	return cfg, nil
 }
 
 // applyDefaults sets fields that have a sensible fallback when omitted from
