@@ -37,6 +37,11 @@ func TestValidatePrincipalName(t *testing.T) {
 		{"line separator", "ro ot", "whitespace"},
 		{"NUL", "ro\x00ot", "control"},
 		{"escape", "ro\x1bot", "control"},
+		{"zero-width space", "root\u200b", "invisible formatting"},
+		{"zero-width joiner", "ro\u200dot", "invisible formatting"},
+		{"right-to-left override", "\u202eroot", "invisible formatting"},
+		{"byte order mark", "\ufeffroot", "invisible formatting"},
+		{"soft hyphen", "ro\u00adot", "invisible formatting"},
 		{"DEL", "ro\x7fot", "control"},
 		{"C1 control", "ro\u0085ot", "whitespace"}, // U+0085 is both a control and a space; the space test runs first
 		{"invalid utf-8", "ro\xffot", "UTF-8"},

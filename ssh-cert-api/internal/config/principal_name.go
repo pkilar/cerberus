@@ -12,7 +12,7 @@ import (
 // judged identically wherever it enters the system.
 //
 // A name must be non-empty, valid UTF-8, and free of whitespace, control
-// characters, ',' and '#'. Each exclusion has a concrete consumer downstream:
+// and invisible formatting characters, ',' and '#'. Each exclusion has a concrete consumer downstream:
 //   - ',' separates principals when a certificate is issued with ssh-keygen -n
 //     and fields in a Casbin policy line, so a name containing one is read back
 //     as two (or collides with another rule);
@@ -21,7 +21,9 @@ import (
 //     different string from its trimmed form, which is how a value that
 //     validated as "$self" once reached the signer as " $self";
 //   - control characters and invalid UTF-8 have no business in an account name
-//     and corrupt logs and audit trails.
+//     and corrupt logs and audit trails;
+//   - invisible formatting characters (Unicode Cf: zero-width, bidi overrides)
+//     let two different names render identically.
 //
 // The reserved tokens "*" and "$self" pass this predicate and are handled by
 // their own rules. They are compared exactly, never trimmed, so " $self" is
@@ -64,6 +66,11 @@ func principalNameDefect(s string) string {
 			return "contains whitespace"
 		case unicode.IsControl(r):
 			return "contains a control character"
+		case unicode.Is(unicode.Cf, r):
+			// Zero-width characters, bidi overrides, BOM, soft hyphen: none is
+			// whitespace or a control character, yet each makes a name render
+			// identically to a different one ("root\u200b" looks like "root").
+			return "contains an invisible formatting character"
 		case r == utf8.RuneError:
 			// The string is valid UTF-8 (checked above), so this is a literal
 			// U+FFFD. encoding/json substitutes it for invalid bytes, so it is
