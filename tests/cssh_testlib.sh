@@ -90,6 +90,11 @@ printf '%s\n' "$url" >>"$STUB_CURL_URLS"
 all="$* $cfg"
 case "$url" in
     */.well-known/openid-configuration)
+        if [ -n "${STUB_DISCOVERY_FILE:-}" ]; then
+            cp "$STUB_DISCOVERY_FILE" "$outfile"
+            printf '200'
+            exit 0
+        fi
         printf '{"device_authorization_endpoint":"https://idp.test/device","token_endpoint":"https://idp.test/token"}\n' >"$outfile"
         printf '200'
         ;;
@@ -99,7 +104,7 @@ case "$url" in
         else
             printf '{"device_code":"DC-SECRET-321","user_code":"ABCD-EFGH","verification_uri":"https://idp.test/activate","interval":0,"expires_in":60}\n' >"$outfile"
         fi
-        printf '200'
+        printf '%s' "${STUB_DEVICE_CODE:-200}"
         ;;
     https://idp.test/token)
         case "$all" in
@@ -236,7 +241,7 @@ setup() {
         STUB_CURL_ARGV STUB_CURL_CFG STUB_CURL_URLS
     STUB_PENDING_FILE="$SANDBOX/pending-polls"
     export STUB_PENDING_FILE
-    unset STUB_SIGN_CODE STUB_SIGN_BODY_FILE STUB_DEVICE_FILE STUB_REFRESH_CODE STUB_PENDING_N
+    unset STUB_SIGN_CODE STUB_SIGN_BODY_FILE STUB_DEVICE_FILE STUB_REFRESH_CODE STUB_PENDING_N STUB_DISCOVERY_FILE STUB_DEVICE_CODE
 }
 
 # mint_cert <dest> <serial>: a certificate for the sandbox key, as the server

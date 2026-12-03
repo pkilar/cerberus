@@ -194,3 +194,9 @@ jobs:
 
       - name: cssh argument parsing tests (zsh)
         run: zsh tests/cssh_argparse_test.sh
+
+      - name: cssh https and terminal-safety tests (bash)
+        run: bash tests/cssh_https_terminal_test.sh
+
+      - name: cssh https and terminal-safety tests (zsh)
+        run: zsh tests/cssh_https_terminal_test.sh

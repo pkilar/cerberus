@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# Tests for cssh's transport and output hygiene, and for the renewal bridge's
+# non-interactive mode.
+#
+#  * https only. cssh sends bearer tokens and Kerberos negotiation to whatever
+#    URL it is given and to whatever endpoints the IdP's discovery document names.
+#    A non-https scheme is refused, and every curl call is pinned to https for the
+#    request and any redirect (--proto / --proto-redir).
+#  * Terminal safety. Text that comes from the server or the IdP (error bodies,
+#    the device-flow URL and user code, cert principals) is printed to the user's
+#    terminal, so control characters are stripped first: an escape sequence in an
+#    error body must not be able to rewrite the screen.
+#  * Renewal. The renewal bridge runs cssh with CSSH_CERT_OUTPUT set while a
+#    remote session is open. It must never start an interactive OIDC device flow,
+#    or a remote peer that triggers renewals can spam login prompts on the
+#    workstation; silent refresh is still allowed.
+#
+#     bash tests/cssh_https_terminal_test.sh
+#     zsh  tests/cssh_https_terminal_test.sh
+
+# shellcheck disable=SC2329  # helpers are called from the test bodies run by run_tests
+SUITE=cssh_https_terminal_test
+# shellcheck source-path=SCRIPTDIR
+. "$(dirname -- "$0")/cssh_testlib.sh"
+
+ESC=$(printf '\033')
+BEL=$(printf '\007')
+CR=$(printf '\r')
+
+assert_no_curl_calls() {
+    [ ! -s "$STUB_CURL_URLS" ] || fail "curl must not have been called: $(cat "$STUB_CURL_URLS")"
+}
+
+assert_url_not_called() {
+    if grep -Fxq -- "$1" "$STUB_CURL_URLS"; then
+        fail "curl must not have been called for $1"
+    fi
+    return 0
+}
+
+# stderr holds no C0 control character other than newline and tab, and no DEL.
+assert_stderr_terminal_safe() {
+    LC_ALL=C tr -d '\000-\010\013-\037\177' <"$SANDBOX/err" | cmp -s - "$SANDBOX/err" \
+        || fail "stderr holds control characters: $(LC_ALL=C cat -v "$SANDBOX/err")"
+}
+
+# ---------------------------------------------------------------------------
+# https only
+# ---------------------------------------------------------------------------
+
+test_cerberus_url_must_be_https() {
+    setup
+    mint_cert "$SERVER_CERT" 520
+    CERBERUS_URL="http://cerberus.test"
+    run_cssh --sign-only --force host
+    assert_rc 2
+    assert_stderr_contains "https"
+    assert_no_curl_calls
+}
+
+test_url_flag_must_be_https() {
+    setup
+    mint_cert "$SERVER_CERT" 521
+    for bad in http://cerberus.test ftp://cerberus.test cerberus.test:8443 file:///etc/passwd; do
+        run_cssh --sign-only --force --url "$bad" host
+        assert_rc 2
+        assert_stderr_contains "https"
+        assert_no_curl_calls
+    done
+    run_cssh --sign-only --force --url=http://cerberus.test host
+    assert_rc 2
+    assert_no_curl_calls
+}
+
+test_oidc_issuer_must_be_https() {
+    setup
+    mint_cert "$SERVER_CERT" 522
+    oidc_env
+    CSSH_OIDC_ISSUER="http://idp.test"
+    run_cssh --sign-only --force host
+    assert_rc 1
+    assert_stderr_contains "https"
+    assert_no_curl_calls
+}
+
+# A discovery document is IdP-controlled input: the endpoints it names receive
+# the client secret, refresh token and device code.
+test_discovered_endpoints_must_be_https() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 500
+    printf '%s\n' '{"device_authorization_endpoint":"https://idp.test/device","token_endpoint":"http://idp.test/token"}' \
+        >"$SANDBOX/discovery.json"
+    STUB_DISCOVERY_FILE="$SANDBOX/discovery.json"
+    export STUB_DISCOVERY_FILE
+    run_cssh --sign-only --force host
+    assert_rc 1
+    assert_stderr_contains "https"
+    assert_url_not_called "http://idp.test/token"
+    assert_url_not_called "https://idp.test/device"
+}
+
+# Every curl call pins both the request and any redirect to https.
+test_every_curl_call_is_pinned_to_https() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 501
+    write_token_cache AT-OLD-111 RT-SECRET-123 -600
+    run_cssh --sign-only --force host
+    assert_ok
+    calls=$(grep -c '^=== call$' "$STUB_CURL_ARGV")
+    [ "$calls" -ge 3 ] || fail "expected discovery, refresh and sign calls, saw $calls"
+    [ "$(grep -c '^--proto$' "$STUB_CURL_ARGV")" -eq "$calls" ] || fail "a curl call lacks --proto =https"
+    [ "$(grep -c '^--proto-redir$' "$STUB_CURL_ARGV")" -eq "$calls" ] || fail "a curl call lacks --proto-redir =https"
+    [ "$(grep -c '^=https$' "$STUB_CURL_ARGV")" -eq $((calls * 2)) ] || fail "--proto/--proto-redir must be =https"
+    # The policy probe is a separate code path.
+    clear_logs
+    fp=$(_cssh_policy_fingerprint "https://cerberus.test" "" oidc)
+    [ "$fp" = fp ] || fail "policy probe returned '$fp'"
+    grep -Fxq -- '--proto-redir' "$STUB_CURL_ARGV" || fail "the policy probe lacks --proto-redir"
+}
+
+# ---------------------------------------------------------------------------
+# Terminal safety
+# ---------------------------------------------------------------------------
+
+test_signing_error_body_is_stripped() {
+    setup
+    mint_cert "$SERVER_CERT" 523
+    printf '{"error":"denied \\u001b[31mRED\\u001b]0;pwned\\u0007 end\\r"}\n' >"$SANDBOX/body"
+    STUB_SIGN_BODY_FILE="$SANDBOX/body"
+    STUB_SIGN_CODE=403
+    export STUB_SIGN_BODY_FILE STUB_SIGN_CODE
+    run_cssh --sign-only --force host
+    assert_rc 1
+    assert_stderr_contains "denied"
+    assert_stderr_contains "RED"
+    assert_stderr_terminal_safe
+}
+
+# A body that is not JSON is printed as is: strip that too.
+test_signing_raw_body_is_stripped() {
+    setup
+    mint_cert "$SERVER_CERT" 524
+    printf 'oops %s[2J%s]0;pwned%s line2%s\n' "$ESC" "$ESC" "$BEL" "$CR" >"$SANDBOX/body"
+    STUB_SIGN_BODY_FILE="$SANDBOX/body"
+    STUB_SIGN_CODE=502
+    export STUB_SIGN_BODY_FILE STUB_SIGN_CODE
+    run_cssh --sign-only --force host
+    assert_rc 1
+    assert_stderr_contains "oops"
+    assert_stderr_contains "line2"
+    assert_stderr_terminal_safe
+}
+
+test_device_flow_prompt_is_stripped() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 502
+    printf '{"device_code":"DC-SECRET-321","user_code":"AB\\u001b[2JCD-EF\\u0007GH","verification_uri":"https://idp.test/act\\u001b]0;pwned\\u0007ivate","verification_uri_complete":"https://idp.test/act?c=\\u001b[31mX","interval":0,"expires_in":60}\n' \
+        >"$SANDBOX/device.json"
+    STUB_DEVICE_FILE="$SANDBOX/device.json"
+    export STUB_DEVICE_FILE
+    run_cssh --sign-only --force host
+    assert_ok
+    assert_stderr_contains "open this URL"
+    assert_stderr_contains "ABCD-EFGH"
+    assert_stderr_terminal_safe
+}
+
+test_idp_error_description_is_stripped() {
+    setup
+    mint_cert "$SERVER_CERT" 525
+    oidc_env
+    printf '{"error":"invalid_client","error_description":"bad \\u001b[31mclient\\u0007"}\n' >"$SANDBOX/device.json"
+    STUB_DEVICE_FILE="$SANDBOX/device.json"
+    STUB_DEVICE_CODE=400
+    export STUB_DEVICE_FILE STUB_DEVICE_CODE
+    run_cssh --sign-only --force host
+    assert_rc 1
+    assert_stderr_contains "device authorization request failed"
+    assert_stderr_contains "bad"
+    assert_stderr_terminal_safe
+}
+
+# ---------------------------------------------------------------------------
+# Renewal bridge: never an interactive login
+# ---------------------------------------------------------------------------
+
+# bridge_cssh runs cssh the way cerberus-session does.
+bridge_cssh() {
+    CSSH_CERT_OUTPUT="$SANDBOX/renewed-cert.pub"
+    export CSSH_CERT_OUTPUT
+    run_cssh --force --sign-only --pubkey "$PUBKEY" --url "https://cerberus.test" --principals alice
+}
+
+test_renewal_without_a_token_does_not_start_the_device_flow() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 510
+    bridge_cssh
+    assert_rc 1
+    assert_url_not_called "https://idp.test/device"
+    assert_stderr_lacks "open this URL"
+    assert_stderr_contains "interactive"
+    [ ! -e "$SANDBOX/renewed-cert.pub" ] || fail "no certificate should have been written"
+}
+
+test_renewal_refreshes_silently_when_it_can() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 511
+    write_token_cache AT-OLD-111 RT-SECRET-123 -600
+    bridge_cssh
+    assert_ok
+    assert_url_not_called "https://idp.test/device"
+    [ -s "$SANDBOX/renewed-cert.pub" ] || fail "the renewed certificate was not written"
+}
+
+test_renewal_does_not_fall_back_to_the_device_flow_when_refresh_fails() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 512
+    write_token_cache AT-OLD-111 RT-SECRET-123 -600
+    STUB_REFRESH_CODE=400
+    export STUB_REFRESH_CODE
+    bridge_cssh
+    assert_rc 1
+    assert_url_not_called "https://idp.test/device"
+    assert_stderr_lacks "open this URL"
+}
+
+# The 401 retry in the sign path also refreshes; it must not start a login either.
+test_renewal_401_retry_does_not_start_the_device_flow() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 513
+    write_token_cache AT-CACHED-111 RT-SECRET-123 3600
+    STUB_SIGN_CODE=401
+    STUB_REFRESH_CODE=400
+    export STUB_SIGN_CODE STUB_REFRESH_CODE
+    bridge_cssh
+    assert_rc 1
+    assert_url_not_called "https://idp.test/device"
+}
+
+# Outside the bridge the same missing token still prompts, as before.
+test_normal_use_still_starts_the_device_flow() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 514
+    run_cssh --force --sign-only host
+    assert_ok
+    assert_stderr_contains "open this URL"
+}
+
+run_tests \
+    test_cerberus_url_must_be_https \
+    test_url_flag_must_be_https \
+    test_oidc_issuer_must_be_https \
+    test_discovered_endpoints_must_be_https \
+    test_every_curl_call_is_pinned_to_https \
+    test_signing_error_body_is_stripped \
+    test_signing_raw_body_is_stripped \
+    test_device_flow_prompt_is_stripped \
+    test_idp_error_description_is_stripped \
+    test_renewal_without_a_token_does_not_start_the_device_flow \
+    test_renewal_refreshes_silently_when_it_can \
+    test_renewal_does_not_fall_back_to_the_device_flow_when_refresh_fails \
+    test_renewal_401_retry_does_not_start_the_device_flow \
+    test_normal_use_still_starts_the_device_flow
