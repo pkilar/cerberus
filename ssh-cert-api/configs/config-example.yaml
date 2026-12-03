@@ -3,6 +3,11 @@
 # It maps Kerberos principals (users) to groups, and groups to specific
 # certificate signing permissions.
 #
+# The file is parsed strictly: an unknown or misspelled key (for example
+# "critical_option:" for "critical_options:") makes the service refuse to start
+# rather than silently dropping the setting, and the file must hold exactly one
+# YAML document.
+#
 # ┌──────────────────────────────────────────────────────────────────────┐
 # │                    CASBIN AUTHORIZATION MODEL                       │
 # ├──────────────────────────────────────────────────────────────────────┤
@@ -214,6 +219,15 @@ observability_http:
 # Per-group rules:
 #   - A group is either `members:` (static) OR `ldap_groups:` (LDAP-backed),
 #     never both. Validated at startup.
+#   - `ldap_backend: <backend name>` ties an LDAP-backed group to the directory
+#     its `ldap_groups` DNs come from. A DN names no directory, so without this
+#     the same DN served by two backends (a dev directory cloned from prod)
+#     would bind a user of one directory to a group meant for the other. With
+#     exactly one backend it may be omitted (that backend is implied); with two
+#     or more it is REQUIRED on every group that uses `ldap_groups`, and the
+#     service refuses to start without it. A group matches only users resolved
+#     by the backend it names. Setting it on a group without `ldap_groups`, or
+#     naming a backend that does not exist, is also refused.
 #   - LDAP failure for an LDAP-backed group fails closed (denies the
 #     request). Static groups are unaffected by LDAP state.
 #
@@ -270,6 +284,15 @@ observability_http:
 #       # service: ldap                 # default
 #       # proto: tcp                    # default
 #       # cache_ttl: 30s                # SRV lookup cache; default 30s, cap 10m
+#       # DNS picks the discovered hosts, so a target is used only if it is the
+#       # domain above or a subdomain of it; others are dropped with a
+#       # ldap.srv.target_rejected warning, and with none left the backend fails
+#       # closed. If the directory hosts live in another domain (AD's
+#       # dc._msdcs.<domain> records point at dc1.<domain>), list it here. When
+#       # set this REPLACES the domain above as the bound.
+#       # The bound (this domain, or each entry here) needs at least two labels;
+#       # a bare TLD such as `com` or `corp` is refused.
+#       # allowed_target_domains: [corp.example.com]
 #     # AD SRV records are on port 389, so choose how to encrypt:
 #     #   starttls -> plaintext dial then upgrade; ldaps -> implicit TLS;
 #     #   none -> plaintext (warned at startup against a non-loopback domain).
@@ -280,6 +303,8 @@ observability_http:
 #     user_base_dn: "DC=corp,DC=example"
 #     user_filter: "(sAMAccountName=%s)"
 #     tls:
+#       # Strongly recommended for srv: without ca_file the system's public CAs
+#       # vouch for the directory's identity (warned at startup).
 #       ca_file: /etc/cerberus/ldap-ca.pem
 
 groups:
@@ -447,8 +472,12 @@ groups:
   # exactly as the directory returns it. Confirm the real value with:
   #   ldapsearch -x -H <url> -b <user_base_dn> '(<user_filter with uid>)' memberOf
   #
+  # With two or more `ldap:` backends every ldap_groups group must also name its
+  # backend, e.g. `ldap_backend: corp-ad` (a single backend is implied).
+  #
   # Active Directory:
   # ssh-admins:
+  #   ldap_backend: corp-ad          # required with 2+ backends; optional with one
   #   ldap_groups:
   #     - "CN=ssh-admins,OU=Groups,DC=corp,DC=example"
   #   certificate_rules:

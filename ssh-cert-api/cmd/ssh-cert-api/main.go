@@ -279,53 +279,82 @@ func main() {
 	}
 	log.Printf("Server listening on https://%s", displayAddr)
 
-	g, gctx := errgroup.WithContext(rootCtx)
+	// SIGINT/SIGTERM cancel sigCtx, which runServers treats as the graceful
+	// shutdown request.
+	sigCtx, stopSignals := signal.NotifyContext(rootCtx, syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 
-	g.Go(func() error {
-		if err := httpServer.ListenAndServeTLS(cfg.TlsCert, cfg.TlsKey); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("https server (cert=%s key=%s): %w", cfg.TlsCert, cfg.TlsKey, err)
-		}
-		return nil
-	})
-
+	listeners := []listener{{
+		serve: func() error {
+			if err := httpServer.ListenAndServeTLS(cfg.TlsCert, cfg.TlsKey); err != nil {
+				return fmt.Errorf("https server (cert=%s key=%s): %w", cfg.TlsCert, cfg.TlsKey, err)
+			}
+			return nil
+		},
+		shutdown: httpServer.Shutdown,
+	}}
 	if obsServer != nil {
 		log.Printf("Observability listening on http://%s (/health, /metrics)", obsServer.Addr)
+		listeners = append(listeners, listener{
+			serve: func() error {
+				if err := obsServer.ListenAndServe(); err != nil {
+					return fmt.Errorf("observability http server (%s): %w", obsServer.Addr, err)
+				}
+				return nil
+			},
+			shutdown: obsServer.Shutdown,
+		})
+	}
+
+	if err := runServers(sigCtx, shutdownGrace, listeners...); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}
+
+// listener is one long-running server: serve blocks until the server stops,
+// shutdown asks it to stop gracefully.
+type listener struct {
+	serve    func() error
+	shutdown func(context.Context) error
+}
+
+// runServers runs every listener until ctx is canceled or one of them fails,
+// then shuts all of them down within grace and returns the first real error.
+// Without the fan-out on failure, a surviving listener would keep the process
+// alive (and a cleartext /health answering "healthy") after the HTTPS server
+// died, and the original error would never be logged.
+func runServers(ctx context.Context, grace time.Duration, listeners ...listener) error {
+	g, gctx := errgroup.WithContext(ctx)
+
+	for _, l := range listeners {
 		g.Go(func() error {
-			if err := obsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				return fmt.Errorf("observability http server (%s): %w", obsServer.Addr, err)
+			if err := l.serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				return err
 			}
 			return nil
 		})
 	}
 
 	g.Go(func() error {
-		sigChan := make(chan os.Signal, 1)
-		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-		defer signal.Stop(sigChan)
-
-		select {
-		case sig := <-sigChan:
-			log.Printf("Received %s — draining connections (deadline %s)", sig, shutdownGrace)
-		case <-gctx.Done():
-			// Server goroutine errored; propagate by returning nil here.
-			return nil
-		}
-
-		// Intentionally detach from gctx here: a grace-timeout for
-		// draining must not be cut short by the parent's cancellation.
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		<-gctx.Done()
+		// The cause is the signal (via NotifyContext) or the failing listener's
+		// error; either way operators need to see that draining has started.
+		log.Printf("Stopping listeners (%v) — draining connections (deadline %s)", context.Cause(gctx), grace)
+		// Detach from gctx: it is already canceled, and the drain budget
+		// must not be cut short by that.
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(gctx), grace)
 		defer cancel()
-		if obsServer != nil {
-			// Best-effort: this listener holds no in-flight work worth
-			// draining, and a failure closing it must not mask an error
-			// draining the signing listener.
-			_ = obsServer.Shutdown(shutdownCtx) //nolint:contextcheck // graceful shutdown ctx is independent by design
+		// Best-effort for all but the first listener, so a failure closing
+		// one cannot keep another from being stopped; the first listener is
+		// the signing one and its drain error is the one worth returning.
+		var first error
+		for i, l := range listeners {
+			if err := l.shutdown(shutdownCtx); err != nil && i == 0 {
+				first = err
+			}
 		}
-		return httpServer.Shutdown(shutdownCtx) //nolint:contextcheck // graceful shutdown ctx is independent by design
-
+		return first
 	})
 
-	if err := g.Wait(); err != nil {
-		log.Fatalf("Server error: %v", err)
-	}
+	return g.Wait()
 }

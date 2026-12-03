@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -302,6 +303,101 @@ groups:
 	}
 	if i := got.Issued(""); !slices.Equal(i, []string{"deploy", "global-root"}) {
 		t.Fatalf("Issued = %v", i)
+	}
+}
+
+// strictBase is a valid config; the strict-decoding tests splice one defect
+// into it so nothing else can be what rejects the file (Rule 11).
+const strictBase = `
+keytab_path: "/etc/keytab/test.keytab"
+groups:
+  admin:
+    members:
+      - admin@example.com
+    certificate_rules:
+      validity: "24h"
+      allowed_principals:
+        - admin
+`
+
+func writeConfigFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+// TestLoadConfig_StrictDecoding pins that a misspelled key is a load error that
+// names the key. yaml.Unmarshal ignores unknown keys, so a typo in a security
+// setting (critical_options, self_principal.deny) would silently drop the
+// restriction.
+func TestLoadConfig_StrictDecoding(t *testing.T) {
+	if _, err := LoadConfig(writeConfigFile(t, strictBase)); err != nil {
+		t.Fatalf("strictBase must load: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "critical_option typo drops a restriction",
+			yaml: strictBase + `      critical_option:
+        source-address: "10.0.0.0/8"
+`,
+			wantErr: "critical_option",
+		},
+		{
+			name: "deny_list typo under self_principal",
+			yaml: strictBase + `self_principal:
+  enabled: true
+  realms: [EXAMPLE.COM]
+  certificate_rules:
+    validity: "1h"
+  deny_list: [root]
+`,
+			wantErr: "deny_list",
+		},
+		{
+			name:    "unknown top-level key",
+			yaml:    strictBase + "strip_realm: [EXAMPLE.COM]\n",
+			wantErr: "strip_realm",
+		},
+		{
+			name:    "second document",
+			yaml:    strictBase + "---\n" + strictBase,
+			wantErr: "multiple YAML documents",
+		},
+		{
+			name:    "empty file",
+			yaml:    "",
+			wantErr: "empty",
+		},
+		{
+			name:    "comment-only file",
+			yaml:    "# nothing here\n",
+			wantErr: "empty",
+		},
+		{
+			name: "duplicate key",
+			yaml: strictBase + `      validity: "1h"
+`,
+			wantErr: "already defined",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadConfig(writeConfigFile(t, tc.yaml))
+			if err == nil {
+				t.Fatalf("LoadConfig accepted %q", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -1217,6 +1313,326 @@ func TestValidate_LDAPSRV(t *testing.T) {
 				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
 			}
 		})
+	}
+}
+
+// twoBackendLDAPConfig is validLDAPConfig plus a second backend "dev" for a
+// disjoint realm; its single group is bound to the first backend explicitly.
+func twoBackendLDAPConfig() Config {
+	c := validLDAPConfig()
+	dev := c.LDAP[0]
+	dev.Name = "dev"
+	dev.Realms = []string{"DEV.EXAMPLE.COM"}
+	dev.URL = "ldaps://ad.dev.example:636"
+	c.LDAP = append(c.LDAP, dev)
+	g := c.Groups["ssh-admins"]
+	g.LDAPBackend = "corp"
+	c.Groups["ssh-admins"] = g
+	return c
+}
+
+func TestValidate_LDAPBackendBinding(t *testing.T) {
+	tests := []struct {
+		name    string
+		build   func() Config
+		wantErr string // "" means valid
+	}{
+		{"single backend, implied", func() Config { return validLDAPConfig() }, ""},
+		{"single backend, explicit", func() Config {
+			c := validLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "corp"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, ""},
+		{"two backends, explicit", func() Config { return twoBackendLDAPConfig() }, ""},
+		{"two backends, group bound to the other one", func() Config {
+			c := twoBackendLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "dev"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, ""},
+		{"two backends, ldap_backend omitted", func() Config {
+			c := twoBackendLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = ""
+			c.Groups["ssh-admins"] = g
+			return c
+		}, `group 'ssh-admins' uses ldap_groups with 2 ldap backends configured (corp, dev); set ldap_backend`},
+		{"unknown backend", func() Config {
+			c := twoBackendLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "prod"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, `unknown ldap_backend "prod"`},
+		{"unknown backend, single-backend deployment", func() Config {
+			c := validLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "prod"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, `unknown ldap_backend "prod"`},
+		{"ldap_backend without ldap_groups", func() Config {
+			c := validLDAPConfig()
+			c.Groups["static"] = Group{
+				Members:          []string{"alice@REALM.EXAMPLE.COM"},
+				LDAPBackend:      "corp",
+				CertificateRules: CertificateRules{Validity: "1h", AllowedPrincipals: PlainPrincipals("alice")},
+			}
+			return c
+		}, "ldap_backend is set but the group has no ldap_groups"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := tt.build()
+			c.applyDefaults()
+			err := c.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestEffectiveLDAPBackend(t *testing.T) {
+	t.Parallel()
+	one := validLDAPConfig()
+	if got, err := one.EffectiveLDAPBackend("ssh-admins"); err != nil || got != "corp" {
+		t.Fatalf("single backend implied: got %q, %v", got, err)
+	}
+	two := twoBackendLDAPConfig()
+	if got, err := two.EffectiveLDAPBackend("ssh-admins"); err != nil || got != "corp" {
+		t.Fatalf("explicit binding: got %q, %v", got, err)
+	}
+	// Validate must stay read-only: resolving the implied backend never writes
+	// it back into the group.
+	if one.Groups["ssh-admins"].LDAPBackend != "" {
+		t.Fatalf("EffectiveLDAPBackend mutated the config: %+v", one.Groups["ssh-admins"])
+	}
+	// A group with no ldap_groups has no LDAP backend.
+	static := validLDAPConfig()
+	static.Groups["static"] = Group{Members: []string{"a@R"}}
+	if got, err := static.EffectiveLDAPBackend("static"); err != nil || got != "" {
+		t.Fatalf("static group: got %q, %v", got, err)
+	}
+}
+
+func TestLoadConfig_LDAPBackendBinding(t *testing.T) {
+	const ldapBlocks = `ldap:
+  - name: corp
+    realms: [CORP.EXAMPLE.COM]
+    url: ldaps://ad.corp.example:636
+    user_base_dn: "DC=corp,DC=example"
+    user_filter: "(uid=%s)"
+    bind: {method: anonymous}
+  - name: dev
+    realms: [DEV.EXAMPLE.COM]
+    url: ldaps://ad.dev.example:636
+    user_base_dn: "DC=dev,DC=example"
+    user_filter: "(uid=%s)"
+    bind: {method: anonymous}
+`
+	groupYAML := func(extra string) string {
+		return ldapBlocks + `keytab_path: "/etc/keytab/test.keytab"
+groups:
+  root-users:
+    ldap_groups: ["CN=root,DC=example"]
+` + extra + `    certificate_rules:
+      validity: "1h"
+      allowed_principals: [root]
+`
+	}
+	cfg, err := LoadConfig(writeConfigFile(t, groupYAML("    ldap_backend: dev\n")))
+	if err != nil {
+		t.Fatalf("explicit binding must load: %v", err)
+	}
+	if got := cfg.Groups["root-users"].LDAPBackend; got != "dev" {
+		t.Fatalf("ldap_backend = %q, want dev", got)
+	}
+	_, err = LoadConfig(writeConfigFile(t, groupYAML("")))
+	if err == nil || !strings.Contains(err.Error(), "root-users") || !strings.Contains(err.Error(), "corp, dev") {
+		t.Fatalf("want an error naming the group and listing both backends, got %v", err)
+	}
+}
+
+func TestValidate_LDAPURLScheme(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		wantErr string // "" means valid
+	}{
+		{"ldaps", "ldaps://ad.corp.example:636", ""},
+		{"ldap", "ldap://ad.corp.example:389", ""},
+		// url.Parse lowercases the scheme, so an uppercase scheme parses
+		// cleanly; it must be refused so no layer can disagree about TLS.
+		{"uppercase LDAPS", "LDAPS://ad.corp.example:636", "scheme"},
+		{"mixed case Ldaps", "Ldaps://ad.corp.example:636", "scheme"},
+		{"uppercase LDAP", "LDAP://ad.corp.example:389", "scheme"},
+		{"http", "http://ad.corp.example", "scheme"},
+		{"ldapi", "ldapi:///var/run/ldapi", "scheme"},
+		{"no scheme", "ad.corp.example:636", "scheme"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validLDAPConfig()
+			c.LDAP[0].URL = tt.url
+			err := c.validateLDAP()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_RejectsUppercaseLDAPScheme(t *testing.T) {
+	const ldapBlock = `ldap:
+  - name: corp
+    realms: [CORP.EXAMPLE.COM]
+    url: %s
+    user_base_dn: "DC=corp,DC=example"
+    user_filter: "(uid=%%s)"
+    bind:
+      method: anonymous
+`
+	good := strictBase + fmt.Sprintf(ldapBlock, "ldaps://ad.corp.example:636")
+	if _, err := LoadConfig(writeConfigFile(t, good)); err != nil {
+		t.Fatalf("baseline must load: %v", err)
+	}
+	bad := strictBase + fmt.Sprintf(ldapBlock, "LDAPS://ad.corp.example:636")
+	_, err := LoadConfig(writeConfigFile(t, bad))
+	if err == nil || !strings.Contains(err.Error(), "scheme") {
+		t.Fatalf("want a scheme error for LDAPS://, got %v", err)
+	}
+}
+
+func TestValidate_LDAPSRVAllowedTargetDomains(t *testing.T) {
+	tests := []struct {
+		name    string
+		domains []string
+		wantErr string // "" means valid
+	}{
+		{"unset", nil, ""},
+		{"one domain", []string{"dirs.example.net"}, ""},
+		{"several, trailing dot", []string{"dirs.example.net", "corp.example.com."}, ""},
+		{"empty entry", []string{""}, "allowed_target_domains"},
+		{"whitespace", []string{"dirs .example.net"}, "whitespace"},
+		{"leading space", []string{" dirs.example.net"}, "whitespace"},
+		{"url", []string{"ldap://dirs.example.net"}, "bare domain"},
+		{"underscore", []string{"_msdcs.example.net"}, "must not start with '_'"},
+		{"wildcard", []string{"*.example.net"}, "wildcard"},
+		{"leading dot", []string{".example.net"}, "allowed_target_domains"},
+		// A bare TLD or single-label name would trust every host under it and
+		// defeat the pin.
+		{"tld", []string{"com"}, "at least two labels"},
+		{"single label", []string{"corp"}, "at least two labels"},
+		{"single label with trailing dot", []string{"local."}, "at least two labels"},
+		{"one bad entry among good ones", []string{"dirs.example.net", "net"}, "at least two labels"},
+		{"empty label", []string{"dirs..example.net"}, "at least two labels"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := validSRVBackendForTest()
+			b.SRV.AllowedTargetDomains = tt.domains
+			c := &Config{LDAP: []LDAPBackend{b}}
+			err := c.validateLDAP()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestValidate_LDAPSRVImpliedAllowedDomain pins the same breadth rule for the
+// default bound: srv.domain becomes the allowed target domain when
+// allowed_target_domains is empty, so a single-label domain would trust every
+// host under it. When the list is set, srv.domain is only the query name.
+func TestValidate_LDAPSRVImpliedAllowedDomain(t *testing.T) {
+	tests := []struct {
+		name    string
+		domain  string
+		allowed []string
+		wantErr string // "" means valid
+	}{
+		{"two labels", "corp.example", nil, ""},
+		{"two labels with trailing dot", "corp.example.", nil, ""},
+		{"single label, implied", "corp", nil, "at least two labels"},
+		{"single label with trailing dot, implied", "corp.", nil, "at least two labels"},
+		{"upper-case TLD, implied", "COM", nil, "at least two labels"},
+		{"single label, list set", "corp", []string{"dirs.example.net"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := validSRVBackendForTest()
+			b.SRV.Domain = tt.domain
+			b.SRV.AllowedTargetDomains = tt.allowed
+			c := &Config{LDAP: []LDAPBackend{b}}
+			err := c.validateLDAP()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "srv.domain") {
+				t.Fatalf("want an srv.domain error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestWarnings_LDAPSRVSystemRoots(t *testing.T) {
+	warnFor := func(mode, caFile string) []Warning {
+		b := validSRVBackendForTest()
+		b.TLSMode = mode
+		b.TLS.CAFile = caFile
+		c := &Config{LDAP: []LDAPBackend{b}}
+		var out []Warning
+		for _, w := range c.Warnings() {
+			if w.Kind == WarnLDAPSRVSystemRoots {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	for _, mode := range []string{LDAPTLSModeLDAPS, LDAPTLSModeStartTLS} {
+		got := warnFor(mode, "")
+		if len(got) != 1 || got[0].Backend != "corp" || !strings.Contains(got[0].Detail, "ca_file") {
+			t.Errorf("tls_mode %s without ca_file: want one warning naming ca_file, got %+v", mode, got)
+		}
+		if got := warnFor(mode, "/etc/cerberus/ldap-ca.pem"); len(got) != 0 {
+			t.Errorf("tls_mode %s with ca_file: want no warning, got %+v", mode, got)
+		}
+	}
+	// No TLS at all: the plaintext warning already covers it.
+	if got := warnFor(LDAPTLSModeNone, ""); len(got) != 0 {
+		t.Errorf("tls_mode none: want no system-roots warning, got %+v", got)
+	}
+	// A url backend names its host explicitly; DNS does not pick it.
+	c := validLDAPConfig()
+	for _, w := range c.Warnings() {
+		if w.Kind == WarnLDAPSRVSystemRoots {
+			t.Errorf("url backend must not raise the srv warning: %+v", w)
+		}
 	}
 }
 

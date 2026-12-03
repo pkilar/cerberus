@@ -4,8 +4,11 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -157,9 +160,16 @@ type OAuthConfig struct {
 // OIDC `oidc_groups:` — never more than one. Enforced by Validate, so operators
 // wanting hybrid behavior must split into separate groups (the
 // first-alphabetical rule still applies across them).
+//
+// LDAPBackend names the LDAP backend whose directory the ldap_groups DNs belong
+// to. Omitted, it means the only configured backend; with two or more backends it
+// is required (see Config.EffectiveLDAPBackend). Its JSON tag is omitempty so a
+// config that does not use it keeps the PolicyFingerprint it had before the field
+// existed.
 type Group struct {
 	Members          []string         `yaml:"members"`
 	LDAPGroups       []string         `yaml:"ldap_groups"`
+	LDAPBackend      string           `yaml:"ldap_backend" json:",omitempty"`
 	OIDCGroups       []string         `yaml:"oidc_groups"`
 	CertificateRules CertificateRules `yaml:"certificate_rules"`
 }
@@ -207,6 +217,15 @@ type LDAPSRV struct {
 	Service  string        `yaml:"service"`   // default "ldap"
 	Proto    string        `yaml:"proto"`     // default "tcp"
 	CacheTTL time.Duration `yaml:"cache_ttl"` // SRV-record cache; default 30s, hard cap ldapCacheTTLMax (10m)
+
+	// AllowedTargetDomains lists the domains an SRV target host may sit under.
+	// Empty means Domain itself: a target is only trusted when it is Domain or a
+	// subdomain of it. DNS chooses SRV targets and the TLS server name follows
+	// the target, so without this bound whoever can spoof the SRV answer picks
+	// the identity the directory connection is verified against. Set it only
+	// when the directory hosts live in a different domain than the SRV record;
+	// when set it replaces Domain rather than adding to it.
+	AllowedTargetDomains []string `yaml:"allowed_target_domains"`
 }
 
 // LDAPBind describes how the API authenticates to the directory. For
@@ -310,10 +329,9 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to read config file at %s: %w", path, err)
 	}
 
-	var cfg Config
-	err = yaml.Unmarshal(data, &cfg)
+	cfg, err := decodeStrict(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse YAML config: %w", err)
+		return nil, err
 	}
 
 	// Fill in defaults before validating; Validate is read-only so callers
@@ -325,6 +343,69 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// decodeStrict parses exactly one YAML document with unknown keys refused.
+// yaml.Unmarshal drops keys it does not recognise, so a typo in a security
+// setting (`critical_option:`, `deny_list:`) would load cleanly and silently
+// remove the restriction it was meant to carry. Duplicate keys are rejected by
+// the decoder itself. An empty file and a second document are refused: the
+// first because it is never a deliberate configuration, the second because
+// everything after the first document would otherwise be ignored unseen.
+func decodeStrict(data []byte) (Config, error) {
+	var cfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return Config{}, errors.New("config file is empty: it holds no YAML document")
+		}
+		return Config{}, fmt.Errorf("failed to parse YAML config: %w", err)
+	}
+	var extra yaml.Node
+	switch err := dec.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+	case err != nil:
+		return Config{}, fmt.Errorf("failed to parse YAML config after the first document: %w", err)
+	default:
+		return Config{}, errors.New("config file holds multiple YAML documents; only the first would be read, so the rest is refused")
+	}
+	return cfg, nil
+}
+
+// EffectiveLDAPBackend returns the name of the LDAP backend whose directory
+// answers for the group's ldap_groups, or "" for a group with no ldap_groups.
+// An explicit ldap_backend wins and must name a configured backend; without one
+// the single configured backend is implied, and two or more are an error rather
+// than a guess: a DN carries no directory identity, so the same DN served by two
+// backends (a dev directory cloned from prod) would otherwise bind a user of
+// one directory to a group meant for the other. It never writes the result back
+// into the Config, so Validate stays read-only.
+func (c *Config) EffectiveLDAPBackend(groupName string) (string, error) {
+	g, ok := c.Groups[groupName]
+	if !ok || len(g.LDAPGroups) == 0 {
+		return "", nil
+	}
+	names := make([]string, len(c.LDAP))
+	for i, b := range c.LDAP {
+		names[i] = b.Name
+	}
+	switch {
+	case g.LDAPBackend != "":
+		if !slices.Contains(names, g.LDAPBackend) {
+			return "", fmt.Errorf("group '%s': unknown ldap_backend %q (configured backends: %s)",
+				groupName, g.LDAPBackend, strings.Join(names, ", "))
+		}
+		return g.LDAPBackend, nil
+	case len(names) == 0:
+		return "", fmt.Errorf("group '%s' references ldap_groups but no ldap: backends are configured", groupName)
+	case len(names) == 1:
+		return names[0], nil
+	default:
+		return "", fmt.Errorf("group '%s' uses ldap_groups with %d ldap backends configured (%s); "+
+			"set ldap_backend to the backend whose directory these groups come from",
+			groupName, len(names), strings.Join(names, ", "))
+	}
 }
 
 // applyDefaults sets fields that have a sensible fallback when omitted from
@@ -480,8 +561,13 @@ func (c *Config) Validate() error {
 		if sources > 1 {
 			return fmt.Errorf("group '%s': members, ldap_groups, and oidc_groups are mutually exclusive — split into separate groups", name)
 		}
-		if hasLDAP && len(c.LDAP) == 0 {
-			return fmt.Errorf("group '%s' references ldap_groups but no ldap: backends are configured", name)
+		if group.LDAPBackend != "" && !hasLDAP {
+			return fmt.Errorf("group '%s': ldap_backend is set but the group has no ldap_groups", name)
+		}
+		if hasLDAP {
+			if _, err := c.EffectiveLDAPBackend(name); err != nil {
+				return err
+			}
 		}
 		if hasOIDC && !c.OAuth.Enabled {
 			return fmt.Errorf("group '%s' references oidc_groups but oauth is not enabled", name)
@@ -650,8 +736,8 @@ func (c *Config) validateLDAP() error {
 		case b.URL == "" && b.SRV == nil:
 			return fmt.Errorf("ldap[%s]: one of url or srv is required", b.Name)
 		case b.URL != "":
-			if _, err := url.Parse(b.URL); err != nil {
-				return fmt.Errorf("ldap[%s]: invalid url %q: %w", b.Name, b.URL, err)
+			if err := validateLDAPURL(b.Name, b.URL); err != nil {
+				return err
 			}
 			if b.TLSMode != "" {
 				return fmt.Errorf("ldap[%s]: tls_mode is only valid with srv (the url scheme already selects TLS)", b.Name)
@@ -719,18 +805,38 @@ func (c *Config) validateLDAP() error {
 // domain (the resolver adds the _service._proto prefix), label-safe
 // service/proto overrides, a bounded cache_ttl, and a required, known tls_mode.
 func validateLDAPSRV(b *LDAPBackend) error {
-	d := strings.TrimSpace(b.SRV.Domain)
-	if d == "" {
+	if strings.TrimSpace(b.SRV.Domain) == "" {
 		return fmt.Errorf("ldap[%s]: srv.domain is required", b.Name)
 	}
-	if d != b.SRV.Domain || strings.ContainsAny(d, " \t\r\n") {
-		return fmt.Errorf("ldap[%s]: srv.domain %q must not contain whitespace", b.Name, b.SRV.Domain)
+	if err := validateBareDomain(b.Name, "srv.domain", b.SRV.Domain); err != nil {
+		return err
 	}
-	if strings.Contains(d, "://") {
-		return fmt.Errorf("ldap[%s]: srv.domain %q must be a bare domain, not a URL", b.Name, b.SRV.Domain)
+	// With no allowed_target_domains, srv.domain is the bound every SRV target
+	// must sit under, so it gets the same breadth rule as the list entries.
+	if len(b.SRV.AllowedTargetDomains) == 0 {
+		if err := requireMultiLabelDomain(b.Name, "srv.domain", b.SRV.Domain); err != nil {
+			return fmt.Errorf("%w (it is the allowed target domain unless srv.allowed_target_domains is set)", err)
+		}
 	}
-	if strings.HasPrefix(d, "_") {
-		return fmt.Errorf("ldap[%s]: srv.domain %q must not start with '_'; the _service._proto prefix is added automatically", b.Name, b.SRV.Domain)
+	for i, d := range b.SRV.AllowedTargetDomains {
+		field := fmt.Sprintf("srv.allowed_target_domains[%d]", i)
+		if strings.TrimSpace(d) == "" {
+			return fmt.Errorf("ldap[%s]: %s must not be empty", b.Name, field)
+		}
+		if err := validateBareDomain(b.Name, field, d); err != nil {
+			return err
+		}
+		if strings.Contains(d, "*") {
+			return fmt.Errorf("ldap[%s]: %s %q must not contain a wildcard; a domain already covers its subdomains",
+				b.Name, field, d)
+		}
+		if strings.HasPrefix(d, ".") {
+			return fmt.Errorf("ldap[%s]: %s %q must not start with '.'; a domain already covers its subdomains",
+				b.Name, field, d)
+		}
+		if err := requireMultiLabelDomain(b.Name, field, d); err != nil {
+			return err
+		}
 	}
 	if b.SRV.Service != "" && !isDNSLabel(b.SRV.Service) {
 		return fmt.Errorf("ldap[%s]: srv.service %q must be a single DNS label", b.Name, b.SRV.Service)
@@ -752,6 +858,51 @@ func validateLDAPSRV(b *LDAPBackend) error {
 	default:
 		return fmt.Errorf("ldap[%s]: invalid tls_mode %q (must be ldaps, starttls, or none)", b.Name, b.TLSMode)
 	}
+}
+
+// validateLDAPURL requires the url scheme to be exactly "ldap" or "ldaps" in
+// lower case. url.Parse folds the scheme to lower case, so a parsed-scheme check
+// alone would pass "LDAPS://" while any consumer that inspects the raw string
+// (the old case-sensitive "ldaps://" prefix test) read it as plaintext. Pinning
+// the spelling here keeps every layer agreed on whether TLS is in use.
+func validateLDAPURL(backend, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("ldap[%s]: invalid url %q: %w", backend, raw, err)
+	}
+	if (u.Scheme != "ldap" && u.Scheme != "ldaps") || !strings.HasPrefix(raw, u.Scheme+"://") {
+		return fmt.Errorf("ldap[%s]: url %q must use the scheme ldap:// or ldaps:// (lower case)", backend, raw)
+	}
+	return nil
+}
+
+// requireMultiLabelDomain refuses a domain with fewer than two non-empty labels
+// (one trailing dot ignored). A bound such as "com" or "corp" would trust every
+// host under it, which defeats the SRV target pin it is meant to provide.
+func requireMultiLabelDomain(backend, field, d string) error {
+	labels := strings.Split(strings.TrimSuffix(d, "."), ".")
+	if len(labels) < 2 || slices.Contains(labels, "") {
+		return fmt.Errorf("ldap[%s]: %s %q must have at least two labels (for example corp.example.com), "+
+			"not a bare TLD or empty label: a bound that broad would trust every host under it", backend, field, d)
+	}
+	return nil
+}
+
+// validateBareDomain checks a domain-valued field: no surrounding or embedded
+// whitespace, no URL scheme, and no leading '_' (the resolver adds the
+// _service._proto prefix itself).
+func validateBareDomain(backend, field, d string) error {
+	if d != strings.TrimSpace(d) || strings.ContainsAny(d, " \t\r\n") {
+		return fmt.Errorf("ldap[%s]: %s %q must not contain whitespace", backend, field, d)
+	}
+	if strings.Contains(d, "://") {
+		return fmt.Errorf("ldap[%s]: %s %q must be a bare domain, not a URL", backend, field, d)
+	}
+	if strings.HasPrefix(d, "_") {
+		return fmt.Errorf("ldap[%s]: %s %q must not start with '_'; the _service._proto prefix is added automatically",
+			backend, field, d)
+	}
+	return nil
 }
 
 // isDNSLabel reports whether s is a non-empty RFC 1035 label ([A-Za-z0-9-], not
@@ -937,6 +1088,7 @@ const (
 	WarnLDAPCacheTTLLong             = "config.ldap.cache_ttl_long"
 	WarnLDAPRealmLowercase           = "config.ldap.realm_lowercase"
 	WarnLDAPTLSModeNone              = "config.ldap.tls_mode_none"
+	WarnLDAPSRVSystemRoots           = "config.ldap.srv_system_roots"
 	WarnStripRealmLowercase          = "config.strip_realm.lowercase"
 	WarnSelfPrincipalRealmLowercase  = "config.self_principal.realm_lowercase"
 	WarnOAuthIssuerNotHTTPS          = "config.oauth.issuer_not_https"
@@ -1014,6 +1166,15 @@ func (c *Config) Warnings() []Warning {
 				Kind:    WarnLDAPTLSModeNone,
 				Backend: b.Name,
 				Detail:  "srv backend uses tls_mode: none; directory traffic including bind credentials is unencrypted",
+			})
+		}
+		if b.SRV != nil && b.TLS.CAFile == "" &&
+			(b.TLSMode == LDAPTLSModeLDAPS || b.TLSMode == LDAPTLSModeStartTLS) {
+			warns = append(warns, Warning{
+				Kind:    WarnLDAPSRVSystemRoots,
+				Backend: b.Name,
+				Detail: "srv backend uses TLS without tls.ca_file, so the system's public CAs vouch for the directory's identity; " +
+					"set tls.ca_file to pin your directory CA",
 			})
 		}
 		if b.Bind.Method == LDAPBindAnonymous && !isLoopbackURL(b.URL) {

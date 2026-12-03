@@ -1,8 +1,12 @@
 package vsockwatch
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -348,5 +352,239 @@ func TestAllowlist_CgroupID_ResolvesUnderConfiguredSlice(t *testing.T) {
 	oldAssumption.CgroupRoot = dir
 	if _, err := oldAssumption.CgroupID(); err == nil {
 		t.Error("CgroupID() under the old system.slice assumption unexpectedly succeeded -- this test no longer distinguishes the bug from the fix")
+	}
+}
+
+// TestClassify_AddrUnreadable_Indeterminate: when the eBPF probe could not read
+// the sockaddr (e.g. a page the process never touched, which the program cannot
+// fault in, yet which the kernel's own copy at connect() would), the target is
+// unknown. That must alert -- never pass -- even for a caller whose exe/uid/
+// cgroup all match, and must never be Blockworthy: we cannot even say the
+// connect targeted the enclave.
+func TestClassify_AddrUnreadable_Indeterminate(t *testing.T) {
+	a := testAllowlist(999, nil, 777, nil)
+	ev := baseEvent()
+	ev.Addr = VMAddr{}
+	ev.AddrUnreadable = true
+	ev.CgroupID = 777
+	cls := a.Classify(ev)
+	if cls.Verdict != Indeterminate {
+		t.Fatalf("Verdict = %v (%s), want Indeterminate", cls.Verdict, cls.Reason)
+	}
+	if cls.Verdict.Blockworthy() {
+		t.Error("an unreadable-address event must never be Blockworthy: the target is unknown")
+	}
+	if !strings.Contains(cls.Reason, "unreadable") {
+		t.Errorf("Reason = %q, want it to say the address was unreadable", cls.Reason)
+	}
+}
+
+// ebpfCgroupEvent is a baseEvent as the eBPF path produces it: Source ebpf and
+// a nonzero cgroup id from bpf_get_current_cgroup_id().
+func ebpfCgroupEvent(cg uint64) Event {
+	ev := baseEvent()
+	ev.Source = SourceEBPF
+	ev.CgroupID = cg
+	return ev
+}
+
+// TestClassify_EBPFCgroupUnresolvable_Indeterminate: the event carries a
+// cgroup id but the EXPECTED cgroup cannot be resolved (wrong --api-slice,
+// cgroup v1, unit missing). That used to be silently skipped -- an unnoticed
+// misconfiguration quietly dropped the strongest identity signal for every
+// classification. It must now be Indeterminate (alert, never Blockworthy).
+func TestClassify_EBPFCgroupUnresolvable_Indeterminate(t *testing.T) {
+	tests := []struct {
+		name string
+		a    *Allowlist
+	}{
+		{"lookup error", testAllowlist(999, nil, 0, errors.New("stat: no such file"))},
+		{"resolves to zero", testAllowlist(999, nil, 0, nil)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cls := tt.a.Classify(ebpfCgroupEvent(777))
+			if cls.Verdict != Indeterminate {
+				t.Fatalf("Verdict = %v (%s), want Indeterminate", cls.Verdict, cls.Reason)
+			}
+			if cls.Verdict.Blockworthy() {
+				t.Error("an unresolvable expected cgroup must never be Blockworthy")
+			}
+			if !strings.Contains(cls.Reason, "cgroup") {
+				t.Errorf("Reason = %q, want it to name the cgroup problem", cls.Reason)
+			}
+		})
+	}
+}
+
+func TestClassify_EBPFCgroupResolvable_StillExpected(t *testing.T) {
+	a := testAllowlist(999, nil, 777, nil)
+	if cls := a.Classify(ebpfCgroupEvent(777)); cls.Verdict != Expected {
+		t.Fatalf("Verdict = %v (%s), want Expected when the expected cgroup resolves and matches", cls.Verdict, cls.Reason)
+	}
+}
+
+// countingHandler is a slog.Handler that records every record, so a test can
+// assert how many Warns a code path emitted.
+type countingHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *countingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r)
+	return nil
+}
+func (h *countingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *countingHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *countingHandler) count(level slog.Level, msg string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, r := range h.records {
+		if r.Level == level && r.Message == msg {
+			n++
+		}
+	}
+	return n
+}
+
+// TestClassify_CgroupLookupFailure_WarnsOncePerStateChange: a broken lookup
+// is surfaced at Warn, but once per transition into the failing state -- not
+// once per event (every sign request is one event; that would be a log flood).
+func TestClassify_CgroupLookupFailure_WarnsOncePerStateChange(t *testing.T) {
+	h := &countingHandler{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(h))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	failing := true
+	a := testAllowlist(999, nil, 777, nil)
+	a.cacheTTL = 0 // re-resolve on every call so the lookup state can change
+	a.statCgroupID = func(string) (uint64, error) {
+		if failing {
+			return 0, errors.New("stat: no such file")
+		}
+		return 777, nil
+	}
+
+	for range 5 {
+		a.Classify(ebpfCgroupEvent(777))
+	}
+	if n := h.count(slog.LevelWarn, "vsockwatch.allowlist.cgroup_lookup_failed"); n != 1 {
+		t.Fatalf("5 failing events logged %d Warns, want exactly 1", n)
+	}
+
+	failing = false
+	if cls := a.Classify(ebpfCgroupEvent(777)); cls.Verdict != Expected {
+		t.Fatalf("after recovery Verdict = %v (%s), want Expected", cls.Verdict, cls.Reason)
+	}
+	if n := h.count(slog.LevelInfo, "vsockwatch.allowlist.cgroup_lookup_recovered"); n != 1 {
+		t.Errorf("recovery logged %d times, want 1", n)
+	}
+
+	failing = true
+	a.Classify(ebpfCgroupEvent(777))
+	a.Classify(ebpfCgroupEvent(777))
+	if n := h.count(slog.LevelWarn, "vsockwatch.allowlist.cgroup_lookup_failed"); n != 2 {
+		t.Errorf("after a second failure episode got %d Warns total, want 2 (one per state change)", n)
+	}
+}
+
+// auditCgroupAllowlist builds an Allowlist whose expected cgroup resolves to
+// 777 and whose per-path stat maps the audited process's cgroup path to
+// procCG (0 and a nonzero err for "does not exist").
+func auditCgroupAllowlist(procPath string, procErr error, procCG uint64) *Allowlist {
+	a := testAllowlist(999, nil, 777, nil)
+	a.statCgroupID = func(path string) (uint64, error) {
+		if path == "/sys/fs/cgroup/system.slice/cerberus-api.service" {
+			return 777, nil // the expected unit cgroup (testAllowlist's Slice + Unit)
+		}
+		if procCG == 0 {
+			return 0, errors.New("stat: no such file")
+		}
+		return procCG, nil
+	}
+	a.procCgroupPath = func(uint32) (string, error) { return procPath, procErr }
+	return a
+}
+
+func auditEvent() Event {
+	ev := baseEvent()
+	ev.Source = SourceAuditd // no cgroup id: the audit log does not carry one
+	return ev
+}
+
+// TestClassify_Auditd_BestEffortProcCgroup: the audit path has no cgroup id, so
+// the check was never applied to it. It now reads /proc/<pid>/cgroup and runs
+// the same comparison; a process that already exited cannot be checked and is
+// Indeterminate rather than passed.
+func TestClassify_Auditd_BestEffortProcCgroup(t *testing.T) {
+	origAttempts, origInterval := cgroupRevalidateAttempts, cgroupRevalidateInterval
+	cgroupRevalidateAttempts, cgroupRevalidateInterval = 2, time.Millisecond
+	defer func() { cgroupRevalidateAttempts, cgroupRevalidateInterval = origAttempts, origInterval }()
+
+	t.Run("matching cgroup is Expected", func(t *testing.T) {
+		a := auditCgroupAllowlist("/system.slice/cerberus-api.service", nil, 0)
+		if cls := a.Classify(auditEvent()); cls.Verdict != Expected {
+			t.Fatalf("Verdict = %v (%s), want Expected", cls.Verdict, cls.Reason)
+		}
+	})
+	t.Run("foreign cgroup is Indeterminate", func(t *testing.T) {
+		a := auditCgroupAllowlist("/user.slice/evil.scope", nil, 111)
+		cls := a.Classify(auditEvent())
+		if cls.Verdict != Indeterminate {
+			t.Fatalf("Verdict = %v (%s), want Indeterminate", cls.Verdict, cls.Reason)
+		}
+		if cls.Verdict.Blockworthy() {
+			t.Error("must not be Blockworthy")
+		}
+	})
+	t.Run("process already gone is Indeterminate", func(t *testing.T) {
+		a := auditCgroupAllowlist("", os.ErrNotExist, 0)
+		cls := a.Classify(auditEvent())
+		if cls.Verdict != Indeterminate {
+			t.Fatalf("Verdict = %v (%s), want Indeterminate", cls.Verdict, cls.Reason)
+		}
+		if !strings.Contains(cls.Reason, "cgroup") {
+			t.Errorf("Reason = %q, want it to name the cgroup lookup", cls.Reason)
+		}
+	})
+	t.Run("cgroup path no longer exists is Indeterminate", func(t *testing.T) {
+		a := auditCgroupAllowlist("/system.slice/cerberus-api.service (deleted)", nil, 0)
+		if cls := a.Classify(auditEvent()); cls.Verdict != Indeterminate {
+			t.Fatalf("Verdict = %v (%s), want Indeterminate", cls.Verdict, cls.Reason)
+		}
+	})
+	t.Run("expected cgroup unresolvable is Indeterminate", func(t *testing.T) {
+		a := testAllowlist(999, nil, 0, errors.New("no unit"))
+		a.procCgroupPath = func(uint32) (string, error) { return "/x", nil }
+		if cls := a.Classify(auditEvent()); cls.Verdict != Indeterminate {
+			t.Fatalf("Verdict = %v (%s), want Indeterminate", cls.Verdict, cls.Reason)
+		}
+	})
+}
+
+func TestParseProcCgroupV2(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+		wantErr        bool
+	}{
+		{"pure v2", "0::/cerberus-api.slice/cerberus-api.service\n", "/cerberus-api.slice/cerberus-api.service", false},
+		{"hybrid keeps only the v2 line", "12:cpu:/foo\n1:name=systemd:/foo\n0::/a.slice/b.service\n", "/a.slice/b.service", false},
+		{"v1 only has no v2 entry", "12:cpu:/foo\n1:name=systemd:/foo\n", "", true},
+		{"empty", "", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseProcCgroupV2(tt.in)
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Errorf("parseProcCgroupV2(%q) = %q, %v; want %q, err=%v", tt.in, got, err, tt.want, tt.wantErr)
+			}
+		})
 	}
 }

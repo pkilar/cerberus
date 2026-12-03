@@ -101,18 +101,41 @@ struct trace_event_raw_sys_enter {
     unsigned long args[6];
 };
 
+// EV_FLAG_ADDR_UNREADABLE marks an event for a connect(2) whose sockaddr this
+// program could not read: bpf_probe_read_user cannot fault in a user page the
+// process has never touched (this program runs in a non-sleepable context),
+// whereas the kernel's own copy_from_user at connect() time can. Silently
+// dropping that connect would let a caller evade detection just by keeping
+// the sockaddr on an untouched page, so it is reported instead -- the target
+// is unknown, so the Go side classifies it Indeterminate (alert, never block).
+#define EV_FLAG_ADDR_UNREADABLE 0x1
+
 // vsock_connect_event is the wire format pushed to the Go-side ring buffer
-// reader (ebpf/loader.go). All fields are naturally aligned (uint64 at
-// offset 16), so there is no compiler-inserted padding to account for on
-// either side of the ABI.
+// reader (ebpf/loader.go, event_codec.go). All fields are naturally aligned
+// (uint64 at offset 16), so there is no compiler-inserted padding to account
+// for on either side of the ABI. The first word is `flags` here; the LSM
+// program (vsock_lsm.c) fills the same 40 bytes with the kernel tid in that
+// word, which neither Go decoder surfaces -- only decodeConnectEvent reads
+// flags, and only for this program's ring buffer. The previous use of this
+// word here (the kernel tid) was never consumed by the Go side.
 struct vsock_connect_event {
-    __u32 pid;   // kernel-visible tid (bottom 32 bits of pid_tgid)
+    __u32 flags; // EV_FLAG_*
     __u32 tgid;  // userspace-visible pid (top 32 bits of pid_tgid)
     __u32 uid;
     __u32 gid;
     __u64 cgroup_id;
     char comm[16]; // TASK_COMM_LEN
 };
+
+// Pin the layout the Go decoder (event_codec.go eventSize/offsets) reads; a
+// change here without a matching decoder change fails the BPF build.
+_Static_assert(sizeof(struct vsock_connect_event) == 40, "vsock_connect_event must be 40 bytes");
+_Static_assert(__builtin_offsetof(struct vsock_connect_event, flags) == 0, "flags at 0");
+_Static_assert(__builtin_offsetof(struct vsock_connect_event, tgid) == 4, "tgid at 4");
+_Static_assert(__builtin_offsetof(struct vsock_connect_event, uid) == 8, "uid at 8");
+_Static_assert(__builtin_offsetof(struct vsock_connect_event, gid) == 12, "gid at 12");
+_Static_assert(__builtin_offsetof(struct vsock_connect_event, cgroup_id) == 16, "cgroup_id at 16");
+_Static_assert(__builtin_offsetof(struct vsock_connect_event, comm) == 24, "comm at 24");
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -122,23 +145,37 @@ struct {
 SEC("tracepoint/syscalls/sys_enter_connect")
 int handle_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
     const void *uservaddr = (const void *)ctx->args[1];
+    int addrlen = (int)ctx->args[2];
 
-    unsigned char buf[SOCKADDR_VM_SIZE];
-    if (bpf_probe_read_user(buf, sizeof(buf), uservaddr) != 0) {
-        return 0; // unreadable / not our target
-    }
-
-    __u16 family;
-    __builtin_memcpy(&family, buf + 0, sizeof(family));
-    if (family != AF_VSOCK) {
+    // The kernel rejects a vsock connect shorter than sizeof(struct
+    // sockaddr_vm) with -EFAULT (vsock_addr_cast), and a NULL address with
+    // -EFAULT, so neither can be a successful vsock connect. Skipping them
+    // here also keeps a short sockaddr_un at the end of a mapped page -- whose
+    // 16-byte read below would spuriously fail -- from raising an event.
+    if (uservaddr == 0 || addrlen < SOCKADDR_VM_SIZE) {
         return 0;
     }
 
-    __u32 port, cid;
-    __builtin_memcpy(&port, buf + 4, sizeof(port));
-    __builtin_memcpy(&cid, buf + 8, sizeof(cid));
-    if (cid != ENCLAVE_CID || port != ENCLAVE_PORT) {
-        return 0; // a vsock connect, but not to the enclave — not our concern
+    unsigned char buf[SOCKADDR_VM_SIZE] = {};
+    __u32 flags = 0;
+    if (bpf_probe_read_user(buf, sizeof(buf), uservaddr) != 0) {
+        // Unreadable here (e.g. a page the process never touched -- the
+        // kernel's own copy at connect() can fault it in, this program
+        // cannot): the target is unknown, so report rather than drop.
+        flags = EV_FLAG_ADDR_UNREADABLE;
+    } else {
+        __u16 family;
+        __builtin_memcpy(&family, buf + 0, sizeof(family));
+        if (family != AF_VSOCK) {
+            return 0;
+        }
+
+        __u32 port, cid;
+        __builtin_memcpy(&port, buf + 4, sizeof(port));
+        __builtin_memcpy(&cid, buf + 8, sizeof(cid));
+        if (cid != ENCLAVE_CID || port != ENCLAVE_PORT) {
+            return 0; // a vsock connect, but not to the enclave — not our concern
+        }
     }
 
     struct vsock_connect_event *ev = bpf_ringbuf_reserve(&events, sizeof(*ev), 0);
@@ -148,7 +185,7 @@ int handle_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
 
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u64 uid_gid = bpf_get_current_uid_gid();
-    ev->pid = (__u32)pid_tgid;
+    ev->flags = flags;
     ev->tgid = (__u32)(pid_tgid >> 32);
     ev->uid = (__u32)uid_gid;
     ev->gid = (__u32)(uid_gid >> 32);

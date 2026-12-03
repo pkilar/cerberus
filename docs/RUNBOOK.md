@@ -973,6 +973,7 @@ If a Cerberus group is LDAP-backed (`ldap_groups:` instead of `members:`), membe
 Operational notes:
 
 - **Adding/removing users:** edit the LDAP group. No service restart required. The change takes effect within `cache_ttl` of the next authentication attempt for that user.
+- **Binding groups to a backend:** an LDAP DN names no directory, so each `ldap_groups:` group is tied to the backend whose directory its DNs come from with `ldap_backend: <backend name>`. With exactly one backend it may be omitted. With two or more backends it is required on every `ldap_groups:` group, and `cerberus-api` refuses to start without it (the error names the group and lists the backends); an unknown backend name, or `ldap_backend` on a group without `ldap_groups`, is refused the same way. A group matches only users that backend resolved, so identical DNs in two directories (a dev directory cloned from prod) never cross over. **Upgrading a multi-backend deployment:** add `ldap_backend:` to every `ldap_groups:` group before restarting. Adding the field changes that group's policy fingerprint (clients re-sign once); configs that do not use it keep their existing fingerprint.
 - **Adding a new LDAP backend or new Cerberus group binding:** edit `config.yaml` and restart `cerberus-api`. Backends are validated at startup; a misconfigured backend refuses to start the service (see [Troubleshooting](#authorization-failures)).
 - **Rotating LDAP credentials:**
   - *Simple bind:* replace `/etc/cerberus/ldap.pw` (mode `0600`, owned by the service user) and `sudo systemctl restart cerberus-api`. The file is read once at startup; rotation requires a restart, the same model used by the Kerberos keytab.
@@ -995,6 +996,19 @@ non-loopback domain). Discovered targets carry their own host and port and are
 tried in RFC 2782 priority order with weighted selection within a tier; the
 client fails over to the next target on a dial or bind failure. TLS certificate
 validation and the GSSAPI SPN use each *discovered* host, not the SRV domain.
+
+DNS chooses those hosts, so an SRV target is only used when it is `srv.domain`
+or a subdomain of it (case-insensitive, trailing dot ignored; `evilcorp.example.com`
+is not under `corp.example.com`). Other targets are dropped with a
+`ldap.srv.target_rejected` warning, and if none remain the backend fails closed.
+Note that the AD-style `dc._msdcs.corp.example.com` domain publishes targets such as
+`dc1.corp.example.com`, which are not under `dc._msdcs.corp.example.com`: list the domain the
+hosts really live in with `srv.allowed_target_domains: [corp.example.com]`. When
+that list is set it replaces `srv.domain` as the bound. Whichever domain is the bound (`srv.domain`, or each `allowed_target_domains` entry) must have at least two labels: a bare `com` or `corp` would trust every host under it and is refused at config load. Always set `tls.ca_file`
+on an `srv:` backend that uses TLS; without it the system's public CAs vouch for
+the directory's identity and Cerberus warns at startup (`config.ldap.srv_system_roots`).
+A `url:` must use the lower-case scheme `ldap://` or `ldaps://`; anything else,
+including `LDAPS://`, is refused at config load.
 
 SRV answers are cached for `srv.cache_ttl` (default 30s, cap 10m). Note: Go's
 resolver does not expose the record's own DNS TTL, so this is a fixed bound, not

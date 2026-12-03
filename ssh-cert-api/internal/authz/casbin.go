@@ -49,6 +49,7 @@ type CasbinAuthorizer struct {
 	groupRules        map[string]*config.CertificateRules // group name -> certificate rules
 	userGroups        map[string][]string                 // user principal -> static groups in sorted order
 	ldapGroupBindings map[string]map[string]struct{}      // Cerberus group name -> normalized DN set
+	ldapGroupBackend  map[string]string                   // Cerberus group name -> LDAP backend its DNs belong to
 	oidcGroupBindings map[string]map[string]struct{}      // Cerberus group name -> accepted OIDC groups-claim values (exact match)
 	resolver          LDAPResolver                        // nil disables LDAP-backed authorization
 	stripRealms       map[string]struct{}                 // realms whose @REALM suffix is stripped for static members lookup; nil disables
@@ -81,6 +82,7 @@ func NewCasbinAuthorizer(cfg *config.Config, resolver LDAPResolver) (*CasbinAuth
 		groupRules:        make(map[string]*config.CertificateRules),
 		userGroups:        make(map[string][]string),
 		ldapGroupBindings: make(map[string]map[string]struct{}),
+		ldapGroupBackend:  make(map[string]string),
 		oidcGroupBindings: make(map[string]map[string]struct{}),
 		resolver:          resolver,
 		stripRealms:       realmSet(cfg.StripRealms),
@@ -127,6 +129,15 @@ func (ca *CasbinAuthorizer) loadPolicies(cfg *config.Config) error {
 			ca.userGroups[member] = append(ca.userGroups[member], groupName)
 		}
 		if len(group.LDAPGroups) > 0 {
+			// A DN names no directory, so each group is bound to the one backend
+			// whose answers it may match. An unscoped group is refused rather than
+			// matched against every backend (Validate reports the same error at
+			// config load; this covers a Config built directly).
+			backend, err := cfg.EffectiveLDAPBackend(groupName)
+			if err != nil {
+				return err
+			}
+			ca.ldapGroupBackend[groupName] = backend
 			dns := make(map[string]struct{}, len(group.LDAPGroups))
 			for _, dn := range group.LDAPGroups {
 				dns[normalizeDN(dn)] = struct{}{}
@@ -330,7 +341,7 @@ func (ca *CasbinAuthorizer) candidateGroups(ctx context.Context, userPrincipal s
 	// LDAP-backed `ldap_groups:` membership, resolved at request time. A
 	// configured resolver that errors for this principal fails closed.
 	if ca.resolver != nil {
-		dns, resolved, err := ca.resolver.GroupsForPrincipal(ctx, userPrincipal)
+		dns, backend, resolved, err := ca.resolver.GroupsForPrincipal(ctx, userPrincipal)
 		if err != nil {
 			slog.Warn("authz.ldap.error",
 				"principal", userPrincipal,
@@ -347,6 +358,13 @@ func (ca *CasbinAuthorizer) candidateGroups(ctx context.Context, userPrincipal s
 			// (`cn=rootusers,cn=groups,...`).
 			slog.Debug("authz.ldap.resolved", "principal", userPrincipal, "dn_count", len(dns), "dns", dns)
 			for groupName, boundDNs := range ca.ldapGroupBindings {
+				// Only the backend that resolved this user may vouch for a group:
+				// the same DN in another directory is a different group.
+				if ca.ldapGroupBackend[groupName] != backend {
+					slog.Debug("authz.ldap.binding.other_backend", "principal", userPrincipal,
+						"group", groupName, "group_backend", ca.ldapGroupBackend[groupName], "resolved_backend", backend)
+					continue
+				}
 				for _, dn := range dns {
 					if _, hit := boundDNs[normalizeDN(dn)]; hit {
 						candidates = append(candidates, groupName)

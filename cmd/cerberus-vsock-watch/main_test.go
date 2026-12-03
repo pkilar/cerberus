@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/pkilar/cerberus/vsockwatch"
 )
@@ -146,5 +150,192 @@ func TestParseWebhookFormat(t *testing.T) {
 		if err == nil && got != tt.want {
 			t.Errorf("parseWebhookFormat(%q) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+// TestEnvConfig_Bool pins that a malformed boolean is surfaced as an error
+// naming the variable instead of silently becoming the default. The motivating
+// case: CERBERUS_VSOCK_WATCH_LSM_ENFORCE=ture used to log a Warn and run with
+// enforcement OFF, i.e. a typo in a security flag silently disabled it.
+func TestEnvConfig_Bool(t *testing.T) {
+	const key = "CERBERUS_VSOCK_WATCH_TEST_BOOL"
+	tests := []struct {
+		name    string
+		set     bool
+		value   string
+		def     bool
+		want    bool
+		wantErr bool
+	}{
+		{name: "unset uses default false", def: false, want: false},
+		{name: "unset uses default true", def: true, want: true},
+		{name: "true", set: true, value: "true", want: true},
+		{name: "false overrides default true", set: true, value: "false", def: true, want: false},
+		{name: "1", set: true, value: "1", want: true},
+		{name: "typo is an error", set: true, value: "ture", wantErr: true},
+		{name: "empty is an error", set: true, value: "", wantErr: true},
+		{name: "yes is an error", set: true, value: "yes", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.set {
+				t.Setenv(key, tt.value)
+			}
+			var cfg envConfig
+			got := cfg.Bool(key, tt.def)
+			err := cfg.Err()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Err() = nil for %q, want an error", tt.value)
+				}
+				if !strings.Contains(err.Error(), key) {
+					t.Errorf("error %q does not name the variable %s", err, key)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Err() = %v, want nil", err)
+			}
+			if got != tt.want {
+				t.Errorf("Bool() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEnvConfig_Duration(t *testing.T) {
+	const key = "CERBERUS_VSOCK_WATCH_TEST_DURATION"
+	t.Run("unset uses default", func(t *testing.T) {
+		var cfg envConfig
+		if got := cfg.Duration(key, 7*time.Second); got != 7*time.Second || cfg.Err() != nil {
+			t.Errorf("Duration() = %v, Err() = %v; want 7s, nil", got, cfg.Err())
+		}
+	})
+	t.Run("valid value", func(t *testing.T) {
+		t.Setenv(key, "250ms")
+		var cfg envConfig
+		if got := cfg.Duration(key, time.Second); got != 250*time.Millisecond || cfg.Err() != nil {
+			t.Errorf("Duration() = %v, Err() = %v; want 250ms, nil", got, cfg.Err())
+		}
+	})
+	t.Run("malformed is an error naming the variable", func(t *testing.T) {
+		t.Setenv(key, "5 seconds")
+		var cfg envConfig
+		cfg.Duration(key, time.Second)
+		err := cfg.Err()
+		if err == nil || !strings.Contains(err.Error(), key) {
+			t.Fatalf("Err() = %v, want an error naming %s", err, key)
+		}
+	})
+}
+
+// TestEnvConfig_ReportsEveryBadVariable pins that one pass reports all
+// malformed variables, so an operator fixes them in one edit rather than one
+// restart per typo.
+func TestEnvConfig_ReportsEveryBadVariable(t *testing.T) {
+	t.Setenv("CERBERUS_VSOCK_WATCH_TEST_A", "ture")
+	t.Setenv("CERBERUS_VSOCK_WATCH_TEST_B", "soon")
+	var cfg envConfig
+	cfg.Bool("CERBERUS_VSOCK_WATCH_TEST_A", false)
+	cfg.Duration("CERBERUS_VSOCK_WATCH_TEST_B", time.Second)
+	err := cfg.Err()
+	if err == nil {
+		t.Fatal("Err() = nil, want both variables reported")
+	}
+	for _, k := range []string{"CERBERUS_VSOCK_WATCH_TEST_A", "CERBERUS_VSOCK_WATCH_TEST_B"} {
+		if !strings.Contains(err.Error(), k) {
+			t.Errorf("error %q does not mention %s", err, k)
+		}
+	}
+}
+
+func TestDetectorHealth_AllHealthy(t *testing.T) {
+	t.Run("both used", func(t *testing.T) {
+		h := &detectorHealth{ebpfUsed: true}
+		if !h.allHealthy() {
+			t.Fatal("allHealthy() = false with nothing stopped")
+		}
+		h.markEBPFDown()
+		if h.allHealthy() {
+			t.Fatal("allHealthy() = true after the eBPF detector stopped")
+		}
+	})
+	t.Run("auditd down alone", func(t *testing.T) {
+		h := &detectorHealth{ebpfUsed: true}
+		h.markAuditdDown()
+		if h.allHealthy() {
+			t.Fatal("allHealthy() = true after the auditd detector stopped")
+		}
+	})
+	t.Run("eBPF disabled by config is not a lost detector", func(t *testing.T) {
+		h := &detectorHealth{ebpfUsed: false}
+		if !h.allHealthy() {
+			t.Fatal("allHealthy() = false although the only configured detector (auditd) is up")
+		}
+		h.markEBPFDown() // can never happen for a disabled detector; must still not matter
+		if !h.allHealthy() {
+			t.Fatal("a disabled eBPF detector must not count against health")
+		}
+		h.markAuditdDown()
+		if h.allHealthy() {
+			t.Fatal("allHealthy() = true after auditd stopped")
+		}
+	})
+}
+
+type recordingShipper struct {
+	mu     sync.Mutex
+	alerts []vsockwatch.Alert
+}
+
+func (r *recordingShipper) Ship(_ context.Context, a vsockwatch.Alert) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.alerts = append(r.alerts, a)
+	return nil
+}
+
+func (r *recordingShipper) snapshot() []vsockwatch.Alert {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]vsockwatch.Alert(nil), r.alerts...)
+}
+
+// TestReportDetectorStopped_AlertsOnSingleDetector pins that losing ONE
+// detector ships a tamper alert on its own. Previously only "both detectors
+// down" alerted, so an attacker (or a crash) that took out one detector left
+// nothing but a log line.
+func TestReportDetectorStopped_AlertsOnSingleDetector(t *testing.T) {
+	for _, src := range []vsockwatch.Source{vsockwatch.SourceAuditd, vsockwatch.SourceEBPF} {
+		t.Run(string(src), func(t *testing.T) {
+			rs := &recordingShipper{}
+			reportDetectorStopped(context.Background(), rs, src, "boom")
+
+			got := rs.snapshot()
+			if len(got) != 1 {
+				t.Fatalf("shipped %d alerts, want exactly 1", len(got))
+			}
+			if got[0].Kind != vsockwatch.KindDetectorTamper {
+				t.Errorf("Kind = %q, want %q", got[0].Kind, vsockwatch.KindDetectorTamper)
+			}
+			if got[0].Detector != src {
+				t.Errorf("Detector = %q, want %q", got[0].Detector, src)
+			}
+			if !strings.Contains(got[0].Reason, "boom") {
+				t.Errorf("Reason = %q, want it to carry the stop reason", got[0].Reason)
+			}
+		})
+	}
+}
+
+// TestReportDetectorStopped_SilentDuringShutdown: a detector returning because
+// the process is being stopped on purpose is not tampering.
+func TestReportDetectorStopped_SilentDuringShutdown(t *testing.T) {
+	rs := &recordingShipper{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reportDetectorStopped(ctx, rs, vsockwatch.SourceEBPF, "context canceled")
+	if n := len(rs.snapshot()); n != 0 {
+		t.Fatalf("shipped %d alerts during shutdown, want 0", n)
 	}
 }

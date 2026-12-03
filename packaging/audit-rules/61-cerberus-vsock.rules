@@ -22,6 +22,18 @@
 # parse", not a silent gap in the eBPF detector, which is independent of this
 # rule.
 #
+# The third rule covers 32-bit processes that connect through the socketcall(2)
+# multiplexer (i386, and arm's compat table; no separate connect syscall is
+# used on that path), which `-S connect` never sees. The kernel audits the
+# sockaddr there too (move_addr_to_kernel -> audit_sockaddr), so the same
+# SYSCALL+SOCKADDR correlation applies unchanged (see
+# TestCorrelator_PairsSocketcallGroup). This rule matches EVERY socketcall
+# (send/recv/etc. as well), so on a host that runs 32-bit processes it adds log
+# volume; on a pure 64-bit host it never fires. A rule that names a syscall the
+# host's audit table lacks makes `augenrules --load` reject the whole set, so if
+# it fails to load on some architecture, delete just this line -- the other two
+# rules are independent of it.
+#
 # After editing rule files, reload with: augenrules --load (or
 # `service auditd restart` on distros without augenrules). Verify with:
 #   auditctl -l | grep cerberus_vsock_watch
@@ -29,3 +41,4 @@
 # this same check and alerts if a previously-observed rule disappears.
 -a always,exit -F arch=b64 -S connect -k cerberus_vsock_watch
 -a always,exit -F arch=b32 -S connect -k cerberus_vsock_watch
+-a always,exit -F arch=b32 -S socketcall -k cerberus_vsock_watch

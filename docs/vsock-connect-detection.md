@@ -136,8 +136,16 @@ A `connect()` to `(CID=16, port=5000)` is **expected** iff all of:
 - `exe` resolves to the packaged binary path (`/usr/bin/ssh-cert-api`; configurable per §4.3)
 - `uid` matches the `cerberus` service account's uid, resolved dynamically at the watcher's startup (not
   hardcoded — differs per install)
-- *(stronger, optional)* the process's cgroup matches `<Allowlist.Slice>/cerberus-api.service` — catches an
-  attacker who copies the binary to the same path outside systemd, or spoofs `argv[0]`
+- the process's cgroup matches `<Allowlist.Slice>/cerberus-api.service` — catches an attacker who copies the
+  binary to the same path outside systemd, or spoofs `argv[0]`. The eBPF path carries the connecting task's
+  cgroup id; the auditd path has none, so the watcher best-effort reads `/proc/<pid>/cgroup` for the audited pid
+  and compares the same way. This check does not fail open: if the **expected** cgroup cannot be resolved (wrong
+  `--api-slice`/`--unit`, cgroup v1, unit not running), or the audited process already exited so its cgroup cannot
+  be read, the event is `Indeterminate` (alert, never `--block`). A lookup failure is logged at Warn
+  (`vsockwatch.allowlist.cgroup_lookup_failed`) once per state change, with an Info on recovery. Consequence on
+  a host where the cgroup check can never resolve (cgroup v1, or a unit without the packaged `Slice=`), every
+  enclave connect — including the legitimate one — alerts, which is the intent: a misconfiguration must not
+  silently remove the strongest identity signal.
 
 Anything else connecting to `CID 16, port 5000` is an **anomaly** → alert at `critical` severity immediately.
 
@@ -257,6 +265,15 @@ Stated plainly, in the same spirit as the existing `KMS-1` writeup: a genuine ro
 - (b) pair this with an **external dead-man's-switch heartbeat**: the watcher pushes an "I'm alive" ping on a
   fixed interval, and the *external* monitoring system (not the host) alerts on the ping's absence. This is
   strictly more robust than relying on a compromised host to self-report its own death.
+
+The loss of any ONE configured detector is reported on its own: when the auditd or eBPF detector returns or
+panics while the process is still meant to be running (including an eBPF program that fails to attach at
+startup), a `detector_tampering` alert naming that detector ships immediately, and the heartbeat is withheld
+for as long as any configured detector is down (it is a health signal, not a bare liveness ping, so the
+external monitor goes red). A detector disabled by configuration (`--disable-ebpf`) is not "configured" and
+does not suppress the heartbeat. Only "every detector down" additionally exits the process for the supervisor
+to restart. Limit: this keys on the detector goroutine ending. A BPF link detached out from under a still
+running process does not by itself end the goroutine, so it is not detected by this mechanism.
 
 An opportunistic or semi-automated attacker (a compromised dependency, an SSRF-to-RCE chain) is far less likely
 to know to disable a bespoke, non-obvious watcher than to just run their exploit — so this meaningfully raises
@@ -524,6 +541,43 @@ detective paths and the LSM gate, it makes exploitation by anything else observa
 but a compromise of ssh-cert-api itself remains fully in scope. Actually *closing* the gap requires moving the
 authorization decision into the enclave itself (forwarding the original Kerberos ticket/OIDC token and
 re-deriving policy inside the PCR0-measured image) — a materially larger project, tracked separately.
+
+### 7.1 Known limits of the tracepoint (and audit) detectors
+
+The `syscalls:sys_enter_connect` probe and the auditd rule watch the *syscall entry*, not the point where the
+kernel acts on the address. That leaves three documented gaps, all of which are closed by running the §4.6 LSM
+gate (at minimum `--lsm-monitor`, which logs and never denies):
+
+- **Address read before the kernel copies it (TOCTOU).** The probe reads the `sockaddr` out of the caller's
+  memory at `sys_enter`; the kernel copies it later (`move_addr_to_kernel`). A second thread can rewrite the
+  buffer between the two, so the probe can see a harmless address while the kernel connects to the enclave. The
+  probe also cannot fault in a user page the process never touched, whereas the kernel's own copy can: that
+  case is no longer a silent drop — the program emits an event flagged "address unreadable", which
+  `Allowlist.Classify` reports as `Indeterminate` (alert, never `--block`, because the target is unknown). A
+  `connect()` shorter than `sizeof(struct sockaddr_vm)` or with a NULL address is not reported (the kernel
+  rejects both for vsock). Expect an occasional unreadable-address alert for an unrelated socket whose
+  `sockaddr` page was swapped out between being written and the syscall; the alert carries pid/exe, so such
+  noise is attributable.
+- **`io_uring` `IORING_OP_CONNECT` never reaches `sys_enter_connect`.** The connect is issued from the ring's
+  worker/submit path (`io_connect` in `io_uring/net.c`), so neither the tracepoint nor an auditd rule on
+  `connect` fires for it.
+- **32-bit `socketcall(2)`.** A 32-bit process using the `socketcall` multiplexer issues syscall 102, not
+  `connect`; the tracepoint is attached to `sys_enter_connect` only and does not hook it. The auditd rules file
+  (`packaging/audit-rules/61-cerberus-vsock.rules`) now carries an `arch=b32 -S socketcall` rule for this; the
+  correlator needs no change (it pairs by record id and never keys on the syscall number). The eBPF tracepoint
+  remains blind to it.
+
+The LSM gate does not share these gaps. Its hook, `security_socket_connect()`, is called from
+`connect_socket()` (formerly inlined in `__sys_connect_file()`) in `net/socket.c`, which every path funnels
+through: `__sys_connect()` calls `move_addr_to_kernel()` first and hands the kernel-resident
+`sockaddr_storage` to `__sys_connect_file()`; the `socketcall` multiplexer dispatches to the same
+`__sys_connect()`; and io_uring's `io_connect()` calls `__sys_connect_file()` directly. So the gate sees the
+address *after* the kernel's own copy (no TOCTOU) and on the io_uring path. In monitor mode it still emits an
+event for a cgroup-mismatched enclave connect (it only skips the deny), so `--lsm-monitor` closes all three
+gaps for detection purposes. Its limit is the one already documented in §4.6: it checks cgroup ancestry only.
+This was checked against the kernel source (`net/socket.c`, `io_uring/net.c`), not assumed; it has not been
+exercised on hardware. **Recommendation: run `--lsm-monitor` alongside the two detectors** wherever the host
+kernel supports BPF LSM.
 
 ## 8. Open questions / follow-ups
 

@@ -83,3 +83,44 @@ func TestPolicyFingerprint_MapOrderIndependent(t *testing.T) {
 		t.Fatal("fingerprint must not depend on map insertion order or on non-policy fields")
 	}
 }
+
+// goldenFingerprintConfig is a fixed policy covering every group source. Its
+// digest is pinned below: the fingerprint is what cssh clients compare to decide
+// whether a cached certificate is stale, so a change to the hashed shape for a
+// config that does not use a new field would make every client re-sign on
+// upgrade.
+func goldenFingerprintConfig() *Config {
+	return &Config{
+		Groups: map[string]Group{
+			"ldap-admins": {
+				LDAPGroups:       []string{"CN=admins,DC=corp,DC=example"},
+				CertificateRules: CertificateRules{Validity: "8h", AllowedPrincipals: PlainPrincipals("root")},
+			},
+			"static": {
+				Members:          []string{"dave@REALM.COM"},
+				CertificateRules: CertificateRules{Validity: "4h", AllowedPrincipals: PlainPrincipals("www")},
+			},
+		},
+		StripRealms: []string{"REALM.COM"},
+	}
+}
+
+func TestPolicyFingerprint_StableWithoutLDAPBackend(t *testing.T) {
+	t.Parallel()
+	const want = "0f4da3fae86818336d475c334c3ad9c33adb7fd3475f79f06336d3d9755cacf4"
+	if got := goldenFingerprintConfig().PolicyFingerprint(); got != want {
+		t.Fatalf("fingerprint of a config with no ldap_backend changed:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestPolicyFingerprint_ChangesWhenLDAPBackendSet(t *testing.T) {
+	t.Parallel()
+	base := goldenFingerprintConfig().PolicyFingerprint()
+	c := goldenFingerprintConfig()
+	g := c.Groups["ldap-admins"]
+	g.LDAPBackend = "corp"
+	c.Groups["ldap-admins"] = g
+	if c.PolicyFingerprint() == base {
+		t.Fatal("binding a group to a backend must change the policy fingerprint")
+	}
+}
