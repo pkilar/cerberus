@@ -2,10 +2,12 @@ package api
 
 import (
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"golang.org/x/time/rate"
 
@@ -17,20 +19,45 @@ const (
 	defaultRateLimitBurst = 10
 )
 
+// minIdleBeforeEvict floors how long an entry must sit unused before it can be
+// evicted, so tiny burst/rps ratios do not make the sweep churn.
+const minIdleBeforeEvict = time.Minute
+
+// limiterEntry is one principal's token bucket plus the last time it was
+// consulted (granted or denied), which is what idle eviction keys on.
+type limiterEntry struct {
+	lim      *rate.Limiter
+	lastUsed time.Time
+}
+
 // principalLimiter enforces per-principal token-bucket rate limits on /sign.
-// Limiters are created lazily on first use and retained for the process
-// lifetime. Footprint is O(unique principals) and bounded by the Kerberos
-// realm, so unbounded growth is not a practical concern.
+// Limiters are created lazily on first use. The principal string comes from
+// the authenticated identity, so the keyspace is only as small as the set of
+// identities the authenticators can produce; to keep memory proportional to
+// the principals active recently rather than ever seen, an entry is dropped
+// once it has sat idle for idleAfter.
 //
-// A typed map guarded by a Mutex is intentional over sync.Map: the
-// storage contract (values are always *rate.Limiter) is visible at the
-// type level, and the hot path (Allow) holds the mutex only for the
-// map lookup, not for the limiter evaluation itself.
+// idleAfter is at least the time an empty bucket needs to refill completely
+// (burst/rps). By then the entry's state is indistinguishable from a freshly
+// created limiter, so eviction never changes what is allowed: it cannot hand
+// out tokens the principal had not earned. With rps <= 0 a bucket never
+// refills, so nothing is ever evicted.
+//
+// Sweeping is amortized inside allow (at most once per idleAfter, under mu)
+// rather than done by a background goroutine, so there is nothing to start,
+// stop or leak.
+//
+// A typed map guarded by a Mutex is intentional over sync.Map: the storage
+// contract is visible at the type level, and the sweep needs a consistent
+// view of the whole map.
 type principalLimiter struct {
-	rps   rate.Limit
-	burst int
-	mu    sync.Mutex
-	m     map[string]*rate.Limiter
+	rps       rate.Limit
+	burst     int
+	idleAfter time.Duration    // evict entries unused for at least this long
+	now       func() time.Time // injectable clock; time.Now in production
+	mu        sync.Mutex
+	m         map[string]*limiterEntry
+	nextSweep time.Time // earliest time the next sweep may run
 }
 
 func newPrincipalLimiter() *principalLimiter {
@@ -46,24 +73,65 @@ func newPrincipalLimiter() *principalLimiter {
 			burst = parsed
 		}
 	}
+	return newPrincipalLimiterWith(rate.Limit(rps), burst, time.Now)
+}
+
+// newPrincipalLimiterWith builds a limiter with an explicit rate, burst and
+// clock; newPrincipalLimiter is the env-configured production entry point.
+func newPrincipalLimiterWith(rps rate.Limit, burst int, now func() time.Time) *principalLimiter {
 	return &principalLimiter{
-		rps:   rate.Limit(rps),
-		burst: burst,
-		m:     make(map[string]*rate.Limiter),
+		rps:       rps,
+		burst:     burst,
+		idleAfter: idleEvictAfter(rps, burst),
+		now:       now,
+		m:         make(map[string]*limiterEntry),
+		nextSweep: now().Add(idleEvictAfter(rps, burst)),
 	}
+}
+
+// idleEvictAfter returns how long an entry must be idle before it is safe to
+// drop: the time to refill an empty bucket (burst/rps), floored at
+// minIdleBeforeEvict. A non-refilling bucket (rps <= 0), or one whose refill
+// time overflows a Duration, is never evicted.
+func idleEvictAfter(rps rate.Limit, burst int) time.Duration {
+	if rps <= 0 {
+		return math.MaxInt64
+	}
+	refill := float64(burst) / float64(rps) * float64(time.Second)
+	if refill >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return max(time.Duration(refill), minIdleBeforeEvict)
 }
 
 // allow reports whether one event is currently permitted for principal.
 // It is safe for concurrent use.
 func (p *principalLimiter) allow(principal string) bool {
 	p.mu.Lock()
-	lim, ok := p.m[principal]
+	defer p.mu.Unlock()
+	now := p.now()
+	p.sweepLocked(now)
+	e, ok := p.m[principal]
 	if !ok {
-		lim = rate.NewLimiter(p.rps, p.burst)
-		p.m[principal] = lim
+		e = &limiterEntry{lim: rate.NewLimiter(p.rps, p.burst)}
+		p.m[principal] = e
 	}
-	p.mu.Unlock()
-	return lim.Allow()
+	e.lastUsed = now
+	return e.lim.AllowN(now, 1)
+}
+
+// sweepLocked drops entries that have been idle for at least idleAfter. It
+// runs at most once per idleAfter; the caller holds p.mu.
+func (p *principalLimiter) sweepLocked(now time.Time) {
+	if now.Before(p.nextSweep) {
+		return
+	}
+	for principal, e := range p.m {
+		if now.Sub(e.lastUsed) >= p.idleAfter {
+			delete(p.m, principal)
+		}
+	}
+	p.nextSweep = now.Add(p.idleAfter)
 }
 
 // middleware wraps next and enforces per-principal rate limiting using the
