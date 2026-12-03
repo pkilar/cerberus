@@ -3,6 +3,11 @@
 # It maps Kerberos principals (users) to groups, and groups to specific
 # certificate signing permissions.
 #
+# The file is parsed strictly: an unknown or misspelled key (for example
+# "critical_option:" for "critical_options:") makes the service refuse to start
+# rather than silently dropping the setting, and the file must hold exactly one
+# YAML document.
+#
 # ┌──────────────────────────────────────────────────────────────────────┐
 # │                    CASBIN AUTHORIZATION MODEL                       │
 # ├──────────────────────────────────────────────────────────────────────┤
