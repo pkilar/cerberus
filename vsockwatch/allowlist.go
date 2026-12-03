@@ -2,9 +2,11 @@ package vsockwatch
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"os/user"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,10 +29,11 @@ type Allowlist struct {
 	// install.
 	Username string
 	// Unit is the systemd unit whose cgroup the caller is expected to be
-	// in, e.g. "cerberus-api.service". Used only for the optional, stronger
-	// cgroup check (§4.1); if the unit's cgroup can't be resolved (cgroup v1,
-	// non-systemd host, unit not running) that check is skipped rather than
-	// failing the whole classification, and is noted in the returned reason.
+	// in, e.g. "cerberus-api.service". Used for the cgroup check (§4.1); if
+	// the unit's cgroup can't be resolved (cgroup v1, non-systemd host, wrong
+	// Slice, unit not running) the check cannot pass, so the event is
+	// Indeterminate (never silently skipped) and the failure is logged at Warn
+	// once per state change.
 	Unit string
 	// Slice is the systemd slice Unit actually runs under, e.g.
 	// "cerberus-api.slice" -- ssh-cert-api's cgroup is expected at
@@ -44,10 +47,10 @@ type Allowlist struct {
 	// check against the same slice), so cmd/cerberus-vsock-watch/main.go
 	// overrides this to the same derived value LSMGuard uses -- both
 	// consumers must agree on where ssh-cert-api's process actually lives.
-	// Getting this wrong doesn't crash anything (an unresolvable path just
-	// makes this check silently skip, same as any other unresolvable-cgroup
-	// case), but it silently degrades every classification to exe/uid-only,
-	// dropping the "stronger, optional" cgroup signal §4.1 describes.
+	// Getting this wrong doesn't crash anything, but the expected cgroup then
+	// cannot be resolved, so every enclave connect -- including the legitimate
+	// ssh-cert-api's -- is reported Indeterminate (with a Warn on the first
+	// failure) until Slice matches the unit's real slice.
 	Slice string
 	// CgroupRoot is the cgroup v2 mount point, normally "/sys/fs/cgroup".
 	// Overridable for tests.
@@ -60,6 +63,12 @@ type Allowlist struct {
 	// (matching what bpf_get_current_cgroup_id() returns for a process in
 	// that cgroup). Overridden in tests.
 	statCgroupID func(path string) (uint64, error)
+	// procCgroupPath returns the cgroup v2 path (relative to the cgroup root,
+	// e.g. "/cerberus-api.slice/cerberus-api.service") the process pid
+	// currently belongs to. Used only for events whose detector carries no
+	// cgroup id (the auditd path). Defaults to reading /proc/<pid>/cgroup;
+	// overridden in tests.
+	procCgroupPath func(pid uint32) (string, error)
 
 	cacheTTL time.Duration
 
@@ -70,6 +79,10 @@ type Allowlist struct {
 	cachedCG    uint64
 	cgResolved  bool
 	cgAt        time.Time
+	// cgLookupFailing records whether the expected-cgroup lookup is currently
+	// failing, so the failure is logged on the transition only, not once per
+	// classified event (every sign request is one event).
+	cgLookupFailing bool
 }
 
 // DefaultCacheTTL bounds how long a resolved uid/cgroup is trusted before
@@ -106,6 +119,8 @@ func NewAllowlist(exePath, username, unit string) *Allowlist {
 		lookupUID:    lookupUIDByUsername,
 		statCgroupID: statCgroupIno,
 		cacheTTL:     DefaultCacheTTL,
+
+		procCgroupPath: readProcCgroupPath,
 	}
 }
 
@@ -121,6 +136,13 @@ type Classification struct {
 // match, so the event is treated as Indeterminate (alert-worthy) rather than
 // silently passed as Expected.
 func (a *Allowlist) Classify(ev Event) Classification {
+	if ev.AddrUnreadable {
+		// The target is unknown, so this cannot be waved through as "not an
+		// enclave-bound connection" below, and cannot be Anomalous either (we
+		// cannot even say it targeted the enclave): Indeterminate alerts and
+		// is never Blockworthy.
+		return Classification{Verdict: Indeterminate, Reason: "connect() destination address was unreadable to the probe; target unknown"}
+	}
 	if !ev.Addr.IsEnclaveTarget() {
 		// Should not happen if the caller only feeds enclave-bound events,
 		// but keep this defensive: never alert on traffic that isn't
@@ -149,11 +171,33 @@ func (a *Allowlist) Classify(ev Event) Classification {
 		}
 	}
 
-	// Cgroup is the strongest signal but optional: skip (not alert, not
-	// indeterminate) when it can't be resolved, e.g. cgroup v1 hosts.
-	if ev.CgroupID != 0 {
+	// Cgroup is the strongest identity signal. It is not optional: when the
+	// expected cgroup cannot be resolved (wrong --api-slice, cgroup v1, unit
+	// missing) the check cannot pass, so the event is Indeterminate rather than
+	// silently waved through -- an unnoticed misconfiguration used to drop this
+	// signal for every classification. Indeterminate alerts but is never
+	// Blockworthy, so this cannot get a legitimate process killed.
+	evCG := ev.CgroupID
+	if evCG == 0 && ev.Source == SourceAuditd {
+		// The audit log carries no cgroup id. Best effort: ask /proc for the
+		// audited pid's cgroup. A process that already exited cannot be
+		// checked; that is Indeterminate, not a pass.
+		id, err := a.procCgroupID(ev.PID)
+		if err != nil {
+			return Classification{Verdict: Indeterminate, Reason: fmt.Sprintf("cgroup of audited pid %d could not be determined (exited already?): %v", ev.PID, err)}
+		}
+		evCG = id
+	}
+	if evCG != 0 {
 		cg, err := a.cgroupID()
-		if err == nil && cg != 0 && ev.CgroupID != cg {
+		if err == nil && cg == 0 {
+			err = fmt.Errorf("expected cgroup for %s resolved to id 0", a.Unit)
+		}
+		a.noteCgroupLookup(err)
+		if err != nil {
+			return Classification{Verdict: Indeterminate, Reason: fmt.Sprintf("expected cgroup for %s could not be resolved, so the cgroup check cannot pass: %v", a.Unit, err)}
+		}
+		if evCG != cg {
 			// The cached expected cgroup may be stale (systemd can
 			// rmdir+recreate a unit's cgroup across a restart, which changes
 			// the inode), or the restart may still be racing systemd's own
@@ -171,7 +215,7 @@ func (a *Allowlist) Classify(ev Event) Classification {
 					time.Sleep(cgroupRevalidateInterval)
 				}
 				fresh, ferr := a.refreshCgroupID()
-				if ferr == nil && fresh != 0 && ev.CgroupID == fresh {
+				if ferr == nil && fresh != 0 && evCG == fresh {
 					matched = true
 					break
 				}
@@ -189,18 +233,75 @@ func (a *Allowlist) Classify(ev Event) Classification {
 			// genuine attacker satisfying this narrower bar (same exe, same
 			// uid, wrong cgroup) is still loudly alerted on every time, just
 			// not auto-killed by this signal alone.
-			return Classification{Verdict: Indeterminate, Reason: fmt.Sprintf("cgroup id %d != expected %d (%s)", ev.CgroupID, cg, a.Unit)}
+			return Classification{Verdict: Indeterminate, Reason: fmt.Sprintf("cgroup id %d != expected %d (%s)", evCG, cg, a.Unit)}
 		}
 	}
 
-	return Classification{Verdict: Expected, Reason: "matches exe/uid" + cgroupSuffix(ev)}
+	suffix := ""
+	if evCG != 0 {
+		suffix = "/cgroup"
+	}
+	return Classification{Verdict: Expected, Reason: "matches exe/uid" + suffix}
 }
 
-func cgroupSuffix(ev Event) string {
-	if ev.CgroupID != 0 {
-		return "/cgroup"
+// noteCgroupLookup logs the expected-cgroup lookup's health on state CHANGES
+// only: one Warn when it starts failing, one Info when it recovers. Logging
+// per event would flood the journal on a persistent misconfiguration (one
+// event per sign request), and logging nothing is the silent skip this
+// replaced.
+func (a *Allowlist) noteCgroupLookup(err error) {
+	a.mu.Lock()
+	changed := (err != nil) != a.cgLookupFailing
+	a.cgLookupFailing = err != nil
+	a.mu.Unlock()
+	if !changed {
+		return
 	}
-	return ""
+	if err != nil {
+		slog.Warn("vsockwatch.allowlist.cgroup_lookup_failed",
+			"unit", a.Unit, "slice", a.Slice, "cgroup_root", a.CgroupRoot, "error", err,
+			"hint", "the cgroup identity check cannot pass; every enclave connect is reported Indeterminate until this resolves (check --api-slice/--unit, cgroup v2)")
+		return
+	}
+	slog.Info("vsockwatch.allowlist.cgroup_lookup_recovered", "unit", a.Unit)
+}
+
+// procCgroupID resolves the cgroup id of pid's CURRENT cgroup: its
+// /proc/<pid>/cgroup v2 path, stat()ed under CgroupRoot -- the same inode
+// bpf_get_current_cgroup_id() would have reported at connect time. Best
+// effort by nature: the process may have exited, or its pid been reused, by
+// the time an audit record is processed.
+func (a *Allowlist) procCgroupID(pid uint32) (uint64, error) {
+	if a.procCgroupPath == nil {
+		return 0, fmt.Errorf("no /proc cgroup reader configured")
+	}
+	rel, err := a.procCgroupPath(pid)
+	if err != nil {
+		return 0, err
+	}
+	return a.statCgroupID(a.CgroupRoot + rel)
+}
+
+// parseProcCgroupV2 extracts the unified-hierarchy ("0::<path>") entry from
+// the content of /proc/<pid>/cgroup. An error means no v2 entry exists (a
+// pure cgroup v1 host), which the caller treats as "cannot check".
+func parseProcCgroupV2(content string) (string, error) {
+	for line := range strings.SplitSeq(content, "\n") {
+		if path, ok := strings.CutPrefix(line, "0::"); ok && path != "" {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("no cgroup v2 (0::) entry in /proc/<pid>/cgroup")
+}
+
+// readProcCgroupPath is procCgroupPath's real implementation.
+func readProcCgroupPath(pid uint32) (string, error) {
+	// #nosec G304 -- the path is built from a numeric pid, not user input.
+	data, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/cgroup")
+	if err != nil {
+		return "", err
+	}
+	return parseProcCgroupV2(string(data))
 }
 
 // uid resolves and caches the expected uid. The resolver call itself (real

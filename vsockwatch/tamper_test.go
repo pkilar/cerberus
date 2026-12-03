@@ -2,6 +2,7 @@ package vsockwatch
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -126,5 +127,50 @@ func TestHeartbeat_Run_ErrorDoesNotStopLoop(t *testing.T) {
 	}
 	if errCount != client.calls {
 		t.Errorf("onError called %d times, want %d (once per failed call)", errCount, client.calls)
+	}
+}
+
+// TestHeartbeat_Run_SuppressedWhileUnhealthy: the external heartbeat is the
+// signal that does not depend on this host reporting honestly, so it must go
+// quiet -- turning the external monitor red -- while any configured detector
+// is down, instead of being a bare liveness ping that keeps saying "fine".
+func TestHeartbeat_Run_SuppressedWhileUnhealthy(t *testing.T) {
+	client := &fakeHeartbeatClient{}
+	h := &Heartbeat{
+		URL:      "http://example.invalid/heartbeat",
+		Client:   client,
+		Interval: 5 * time.Millisecond,
+		Healthy:  func() bool { return false },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_ = h.Run(ctx, nil)
+
+	if client.calls != 0 {
+		t.Fatalf("got %d heartbeat calls while unhealthy, want 0", client.calls)
+	}
+}
+
+func TestHeartbeat_Run_ResumesWhenHealthy(t *testing.T) {
+	client := &fakeHeartbeatClient{}
+	var healthy atomic.Bool
+	h := &Heartbeat{
+		URL:      "http://example.invalid/heartbeat",
+		Client:   client,
+		Interval: 5 * time.Millisecond,
+		Healthy:  healthy.Load,
+	}
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		healthy.Store(true)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	_ = h.Run(ctx, nil)
+
+	if client.calls < 1 {
+		t.Fatal("no heartbeat sent after the detectors became healthy")
 	}
 }

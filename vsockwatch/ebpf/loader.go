@@ -117,7 +117,7 @@ func (w *Watcher) Run(ctx context.Context, onReady func()) error {
 			return fmt.Errorf("vsockwatch/ebpf: reading ring buffer: %w", err)
 		}
 
-		ev, err := decodeEvent(record.RawSample)
+		ev, err := decodeConnectEvent(record.RawSample)
 		if err != nil {
 			// A malformed sample shouldn't be possible (we control both
 			// sides of this ABI), but never let one bad record kill the

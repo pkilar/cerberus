@@ -2,13 +2,17 @@ package ebpf
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"testing"
+	"time"
 
 	cilium "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"github.com/cilium/ebpf/ringbuf"
 )
 
 // TestLSMObject_ParsesAsValidELF is the LSM-object mirror of
@@ -282,5 +286,37 @@ func TestReadEnforceOverride(t *testing.T) {
 	v, ok = readEnforceOverride(path)
 	if !ok || v {
 		t.Errorf("readEnforceOverride(%q) = (%v, %v), want (false, true)", path, v, ok)
+	}
+}
+
+// failingRingReader is a ringReader whose Read fails immediately with a
+// non-context error, modelling a ring buffer fault (not a shutdown).
+type failingRingReader struct{ err error }
+
+func (r failingRingReader) Read() (ringbuf.Record, error) { return ringbuf.Record{}, r.err }
+func (failingRingReader) Close() error                    { return nil }
+
+// TestLSMGuard_Consume_ReadErrorReturnsPromptly pins the fix for a hang: a
+// non-context reader.Read error used to block consume forever, because the
+// deferred pollWG.Wait() waited for pollLoop, which only exits on ctx
+// cancellation -- and ctx is exactly what had NOT been canceled. The error
+// never reached main.go's lsmEnforceFatal path and the ring buffer stopped
+// draining with the process still reporting healthy.
+func TestLSMGuard_Consume_ReadErrorReturnsPromptly(t *testing.T) {
+	g := &LSMGuard{}
+	readErr := errors.New("ring buffer fault")
+
+	result := make(chan error, 1)
+	go func() {
+		result <- g.consume(context.Background(), failingRingReader{err: readErr}, &fakePolicyWriter{}, time.Hour, nil)
+	}()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, readErr) {
+			t.Fatalf("consume() = %v, want an error wrapping %v", err, readErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("consume() did not return after a non-context ring buffer read error (pollLoop never stopped)")
 	}
 }

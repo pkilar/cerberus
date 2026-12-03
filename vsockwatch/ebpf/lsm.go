@@ -283,11 +283,40 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 		pollInterval = defaultLSMPollInterval
 	}
 
+	return g.consume(ctx, reader, pw, pollInterval, onReady)
+}
+
+// ringReader is the slice of *ringbuf.Reader that consume uses -- an
+// interface so a test can inject a reader that fails on demand, which the real
+// ring buffer cannot do without a privileged BPF load.
+type ringReader interface {
+	Read() (ringbuf.Record, error)
+	Close() error
+}
+
+var _ ringReader = (*ringbuf.Reader)(nil)
+
+// consume runs the enforce-toggle poll loop and the ring buffer read loop
+// until ctx is canceled or reader.Read fails. Broken out from Run so the
+// shutdown ordering is testable without a BPF load.
+func (g *LSMGuard) consume(ctx context.Context, reader ringReader, pw policyMapWriter, pollInterval time.Duration, onReady func()) error {
+	// pollLoop runs on a CHILD context that this function itself cancels on
+	// the way out. It must not run on ctx directly: a non-context reader.Read
+	// error returns from this function while ctx is still live, and the
+	// WaitGroup join below would then wait forever for a pollLoop that only
+	// exits on ctx.Done() -- the error would never reach the caller (so
+	// main.go's lsmEnforceFatal never runs) and the ring buffer would stop
+	// draining. Cancel-then-wait in ONE defer, so the order cannot be
+	// inverted by a later edit (separate defers run LIFO).
+	pollCtx, stopPoll := context.WithCancel(ctx)
 	var pollWG sync.WaitGroup
 	pollWG.Go(func() {
-		g.pollLoop(ctx, pw, pollInterval)
+		g.pollLoop(pollCtx, pw, pollInterval)
 	})
-	defer pollWG.Wait()
+	defer func() {
+		stopPoll()
+		pollWG.Wait()
+	}()
 
 	// ringbuf.Reader.Read blocks; unblock it on ctx cancellation by closing
 	// the reader from a side goroutine — same shutdown pattern as

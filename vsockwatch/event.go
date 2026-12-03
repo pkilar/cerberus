@@ -37,7 +37,14 @@ type Event struct {
 	// configuration — see docs/vsock-connect-detection.md §4.1).
 	CgroupID uint64
 	Addr     VMAddr
-	Source   Source
+	// AddrUnreadable is set by a detector that observed a connect() but could
+	// not read its destination address (the eBPF tracepoint program cannot
+	// fault in a user page the process never touched, though the kernel's own
+	// copy at connect() can -- an evasion if the event were simply dropped).
+	// Addr is then the zero value, not a claim about the target; Classify
+	// reports such an event as Indeterminate.
+	AddrUnreadable bool
+	Source         Source
 }
 
 // Time is a thin alias so tests can construct Events without importing
