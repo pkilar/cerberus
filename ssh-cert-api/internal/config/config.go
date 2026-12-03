@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -627,13 +628,8 @@ func (c *Config) Validate() error {
 			}
 		}
 
-		// The extension is Cerberus vocabulary with a client-side effect, so it
-		// has exactly one source: the login_as_issued flag. Hand-rolling it
-		// through static_attributes would work but hide the behaviour from the
-		// field that documents it.
-		if _, reserved := rules.StaticAttributes[LoginAsIssuedExtension]; reserved {
-			return fmt.Errorf("group '%s': %s is a reserved extension; set login_as_issued: true instead of adding it to static_attributes",
-				name, LoginAsIssuedExtension)
+		if err := validateExtensionNames(fmt.Sprintf("group '%s'", name), &rules); err != nil {
+			return err
 		}
 
 		if err := validateFlagExtensions(name, "permissions", rules.Permissions); err != nil {
@@ -955,6 +951,83 @@ func validateFlagExtensions(group, field string, m map[string]string) error {
 	return nil
 }
 
+// criticalOptionNames are the OpenSSH certificate critical options this config
+// knows by name. A critical option only restricts when it sits in the
+// certificate's critical-options section; the same name in the extensions
+// section (permissions, static_attributes) is an unknown extension that sshd
+// ignores, so the restriction the operator wrote simply does not exist.
+var criticalOptionNames = map[string]struct{}{
+	"force-command":   {},
+	"source-address":  {},
+	"verify-required": {},
+}
+
+// standardExtensionNames are the OpenSSH standard extensions. The reverse
+// mistake is just as silent in effect but louder in failure: in critical_options
+// they become critical options sshd does not recognise, and sshd refuses a
+// certificate carrying an unrecognised critical option outright.
+var standardExtensionNames = map[string]struct{}{
+	"permit-X11-forwarding":   {},
+	"permit-agent-forwarding": {},
+	"permit-port-forwarding":  {},
+	"permit-pty":              {},
+	"permit-user-rc":          {},
+	"no-touch-required":       {},
+}
+
+// validateExtensionNames checks that every name sits in the certificate section
+// it belongs to. owner names the group (or self_principal) for the error.
+//
+//   - LoginAsIssuedExtension is Cerberus vocabulary with a client-side effect, so
+//     it has exactly one source, the login_as_issued flag. Written by hand into
+//     any of the three maps it is refused: in static_attributes it hides the
+//     behaviour from the field that documents it, and in permissions it collides
+//     with the extension the API adds, which the enclave refuses, failing every
+//     /sign for the group with a 500.
+//   - Critical-option names are refused in permissions and static_attributes, and
+//     standard extension names in critical_options (see the two sets above).
+//   - A key in both permissions and static_attributes is refused: both merge into
+//     the certificate's extensions and the enclave rejects the overlap per
+//     request, so the group could never sign.
+func validateExtensionNames(owner string, r *CertificateRules) error {
+	extensionMaps := []struct {
+		field string
+		m     map[string]string
+	}{
+		{"permissions", r.Permissions},
+		{"static_attributes", r.StaticAttributes},
+	}
+	for _, f := range extensionMaps {
+		for _, k := range slices.Sorted(maps.Keys(f.m)) {
+			if k == LoginAsIssuedExtension {
+				return fmt.Errorf("%s: %s is a reserved extension and cannot be set in %s; set login_as_issued: true instead",
+					owner, k, f.field)
+			}
+			if _, isCritical := criticalOptionNames[k]; isCritical {
+				return fmt.Errorf("%s: %s key %q is a critical option, not an extension: sshd ignores it here and the restriction "+
+					"would silently not apply; move it to critical_options", owner, f.field, k)
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(r.CriticalOptions)) {
+		if k == LoginAsIssuedExtension {
+			return fmt.Errorf("%s: %s is a reserved extension and cannot be set in critical_options; set login_as_issued: true instead",
+				owner, k)
+		}
+		if _, isExtension := standardExtensionNames[k]; isExtension {
+			return fmt.Errorf("%s: critical_options key %q is a standard extension, not a critical option: sshd refuses a "+
+				"certificate with an unrecognised critical option; move it to permissions", owner, k)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(r.Permissions)) {
+		if _, dup := r.StaticAttributes[k]; dup {
+			return fmt.Errorf("%s: key %q is present in both permissions and static_attributes; both become certificate "+
+				"extensions and the enclave rejects the overlap on every request", owner, k)
+		}
+	}
+	return nil
+}
+
 // validateServicePrincipal rejects a service_principal that is not a full SPN.
 // The value selects a keytab entry by exact component match, and keytab
 // entries for HTTP services are two-component (service class + host); a bare
@@ -1014,6 +1087,9 @@ func (c *Config) validateSelfPrincipal() error {
 	if d > messages.MaxValidity {
 		return fmt.Errorf("self_principal validity %v exceeds maximum allowed %v", d, messages.MaxValidity)
 	}
+	if err := validateExtensionNames("self_principal", &rules); err != nil {
+		return err
+	}
 	if err := validateFlagExtensions("self_principal", "permissions", rules.Permissions); err != nil {
 		return err
 	}
@@ -1071,6 +1147,18 @@ func (c *Config) validateOAuth() error {
 	if strings.Contains(o.Realm, "@") {
 		return fmt.Errorf("oauth.realm %q must not contain '@'", o.Realm)
 	}
+	// An OIDC identity is user@<oauth.realm>. If that realm is also a Kerberos
+	// realm the config knows about, the two identities are the same string: the
+	// cert KeyID, audit log and rate-limit bucket cannot tell them apart, the
+	// user is routed to that realm's LDAP backend, and strip_realms removes the
+	// realm as it would a Kerberos one. This is the one identity-separation
+	// invariant that must not depend on operator care, so it is refused at load.
+	// self_principal.realms is deliberately not consulted: it is the documented
+	// way to opt OIDC users into self-issuance (see Warnings).
+	if where := c.kerberosRealmReference(o.Realm); where != "" {
+		return fmt.Errorf("oauth.realm %q is also a Kerberos realm (%s); an OIDC identity must never be indistinguishable "+
+			"from a Kerberos principal, pick a label unique to OIDC", o.Realm, where)
+	}
 	if len(o.Algorithms) == 0 {
 		return fmt.Errorf("oauth is enabled but has no algorithms; list the JWS signing algorithms to accept")
 	}
@@ -1095,6 +1183,34 @@ func (c *Config) validateOAuth() error {
 	return nil
 }
 
+// kerberosRealmReference reports where the config names realm as a Kerberos
+// realm, or "" if it does not. Comparison is case-insensitive: realm matching
+// elsewhere is exact, but a label differing from a real realm only in case is a
+// trap for the operator, not a separate namespace worth preserving. The sources
+// are every place a Kerberos realm is stated: LDAP backend realms, strip_realms,
+// the @REALM part of static members, and service_principal.
+func (c *Config) kerberosRealmReference(realm string) string {
+	for _, b := range c.LDAP {
+		if slices.ContainsFunc(b.Realms, func(r string) bool { return strings.EqualFold(r, realm) }) {
+			return fmt.Sprintf("ldap backend '%s' realms", b.Name)
+		}
+	}
+	if slices.ContainsFunc(c.StripRealms, func(r string) bool { return strings.EqualFold(r, realm) }) {
+		return "strip_realms"
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Groups)) {
+		for _, m := range c.Groups[name].Members {
+			if at := strings.LastIndex(m, "@"); at >= 0 && strings.EqualFold(m[at+1:], realm) {
+				return fmt.Sprintf("members of group '%s'", name)
+			}
+		}
+	}
+	if _, r, ok := strings.Cut(c.ServicePrincipal, "@"); ok && strings.EqualFold(r, realm) {
+		return "service_principal"
+	}
+	return ""
+}
+
 // Warning kinds. The string value is used directly as the slog event name at
 // startup so log aggregators can key on it; the prefix follows the
 // <area>.<event>[.<sub>] convention shared with the rest of the service.
@@ -1110,7 +1226,7 @@ const (
 	WarnStripRealmLowercase          = "config.strip_realm.lowercase"
 	WarnSelfPrincipalRealmLowercase  = "config.self_principal.realm_lowercase"
 	WarnOAuthIssuerNotHTTPS          = "config.oauth.issuer_not_https"
-	WarnOAuthRealmCollision          = "config.oauth.realm_collision"
+	WarnOAuthRealmNotSelfEligible    = "config.oauth.realm_not_self_eligible"
 	WarnOAuthLeewayLong              = "config.oauth.leeway_long"
 	WarnObservabilityHTTPExposed     = "config.observability_http.exposed"
 )
@@ -1252,21 +1368,18 @@ func (c *Config) Warnings() []Warning {
 				Detail: fmt.Sprintf("oauth.issuer %q is not https://; discovery and JWKS are fetched over an unauthenticated channel", c.OAuth.Issuer),
 			})
 		}
-		// A realm label that collides with an LDAP backend realm or a strip_realms
-		// entry would misroute OIDC identities into LDAP or strip their synthetic
-		// realm, breaking the identity contract described on OAuthConfig.
-		collides := slices.Contains(c.StripRealms, c.OAuth.Realm)
-		for i := range c.LDAP {
-			if slices.Contains(c.LDAP[i].Realms, c.OAuth.Realm) {
-				collides = true
-				break
-			}
-		}
-		if collides {
+		// self_principal eligibility is decided by realm alone, so an OIDC user can
+		// self-issue only when oauth.realm is listed in self_principal.realms. With
+		// both features on and the realm unlisted, OIDC users silently never get a
+		// self principal. That is the safe default and may be intended, hence a
+		// warning rather than an error.
+		if c.SelfPrincipal.Enabled && !slices.Contains(c.SelfPrincipal.Realms, c.OAuth.Realm) {
 			warns = append(warns, Warning{
-				Kind:   WarnOAuthRealmCollision,
-				Key:    c.OAuth.Realm,
-				Detail: "oauth.realm collides with an LDAP backend realm or a strip_realms entry; pick a label unique to OIDC",
+				Kind: WarnOAuthRealmNotSelfEligible,
+				Key:  c.OAuth.Realm,
+				Detail: fmt.Sprintf("self_principal and oauth are both enabled but oauth.realm %q is not in self_principal.realms; "+
+					"OIDC users will never receive a self principal (list it there to opt OIDC users in, or ignore this if intended)",
+					c.OAuth.Realm),
 			})
 		}
 		if c.OAuth.Leeway > 2*time.Minute {

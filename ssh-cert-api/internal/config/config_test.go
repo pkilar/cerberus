@@ -2081,7 +2081,7 @@ func TestValidate_OAuth(t *testing.T) {
 			name: "group mixing oidc_groups and members",
 			mutate: func(c *Config) {
 				g := c.Groups["ssh-admins"]
-				g.Members = []string{"alice@OIDC"}
+				g.Members = []string{"alice@EXAMPLE.COM"}
 				c.Groups["ssh-admins"] = g
 			},
 			wantErr: "mutually exclusive",
@@ -2178,15 +2178,6 @@ func TestWarnings_OAuth(t *testing.T) {
 			want: []Warning{{
 				Kind:   WarnOAuthIssuerNotHTTPS,
 				Detail: `oauth.issuer "http://idp.example.com" is not https://; discovery and JWKS are fetched over an unauthenticated channel`,
-			}},
-		},
-		{
-			name:   "realm collides with strip_realms",
-			mutate: func(c *Config) { c.StripRealms = []string{"OIDC"} },
-			want: []Warning{{
-				Kind:   WarnOAuthRealmCollision,
-				Key:    "OIDC",
-				Detail: "oauth.realm collides with an LDAP backend realm or a strip_realms entry; pick a label unique to OIDC",
 			}},
 		},
 		{
