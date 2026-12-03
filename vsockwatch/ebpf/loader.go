@@ -69,6 +69,10 @@ func (w *Watcher) Run(ctx context.Context, onReady func()) error {
 		return fmt.Errorf("vsockwatch/ebpf: parsing embedded object: %w", err)
 	}
 
+	if err := setEnclaveConstants(spec); err != nil {
+		return err
+	}
+
 	coll, err := cilium.NewCollection(spec)
 	if err != nil {
 		return fmt.Errorf("vsockwatch/ebpf: loading program into kernel: %w", err)

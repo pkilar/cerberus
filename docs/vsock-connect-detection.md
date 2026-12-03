@@ -121,6 +121,10 @@ bytecode is a fixed virtual ISA — the same compiled object is portable across 
 a separate per-arch build. The tradeoff: the object embedded via `go:embed` in the Go binary is a **checked-in,
 prebuilt artifact** (`vsockwatch/ebpf/src/vsock_connect.bpf.o`), not rebuilt from source at package-build time —
 see `make vsock-watch-bpf` (root `Makefile`) to regenerate it, and §6 for what must be re-verified after doing so.
+`make vsock-watch-bpf-check`, run in CI by the `bpf-objects` job, rebuilds both objects with the pinned clang
+(`BPF_CLANG_VERSION`) and fails unless each is byte-identical to the committed one, so a stale or substituted object
+cannot ship unnoticed. The enclave CID and port are not compiled in: the loader writes them into each object's
+`.rodata` from the `constants` package before load, so changing those constants needs no rebuild.
 
 ### Option C — both (recommended)
 Run `auditd` (cheap, ubiquitous, independent code path) **and** the eBPF watcher (precise signal) side by side.

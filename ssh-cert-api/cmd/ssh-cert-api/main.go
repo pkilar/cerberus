@@ -11,15 +11,18 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/pkilar/cerberus/constants"
 	"github.com/pkilar/cerberus/logging"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/api"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/auth"
@@ -35,6 +38,52 @@ import (
 )
 
 const shutdownGrace = 10 * time.Second
+
+// maxCanaryBytes caps the KMS policy canary file. A KMS ciphertext is at most
+// ~6 KiB; 64 KiB is generous without letting a wrong path (a log, a device)
+// be slurped into memory.
+const maxCanaryBytes = 64 << 10
+
+// loadCanary reads the KMS policy canary ciphertext named by
+// KMS_POLICY_CANARY_PATH. set is whether the variable was present at all
+// (os.LookupEnv), so a blank value is an operator error rather than "off".
+// Returns nil, nil when the check is not requested.
+func loadCanary(path string, set bool) ([]byte, error) {
+	if !set {
+		return nil, nil
+	}
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("KMS_POLICY_CANARY_PATH is set but empty")
+	}
+	// #nosec G304 -- path comes from the KMS_POLICY_CANARY_PATH env var set by the
+	// operator, like CONFIG_PATH; the read is size-capped below.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read canary: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxCanaryBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read canary %s: %w", path, err)
+	}
+	switch {
+	case len(data) == 0:
+		return nil, fmt.Errorf("canary file %s is empty", path)
+	case len(data) > maxCanaryBytes:
+		return nil, fmt.Errorf("canary file %s is larger than %d bytes; a KMS ciphertext is at most ~6 KiB", path, maxCanaryBytes)
+	}
+	return data, nil
+}
+
+// kmsPolicyReminder is the detail text of the startup.kms_policy_reminder event.
+func kmsPolicyReminder(canaryConfigured bool) string {
+	const base = "KMS key policy must deny non-attested Decrypt (kms:RecipientAttestation:PCR0 condition, no unconditioned Decrypt); see docs/kms-attestation-policy.md"
+	if canaryConfigured {
+		return base + "; KMS_POLICY_CANARY_PATH is set, so startup will verify that a plain Decrypt is denied"
+	}
+	return base + "; KMS_POLICY_CANARY_PATH is unset, so the startup check that a plain Decrypt is denied is OFF " +
+		"(set it to a canary ciphertext under the same CMK to enable)"
+}
 
 func main() {
 	showVersion := flag.Bool("V", false, "print version and exit")
@@ -112,8 +161,20 @@ func main() {
 	// Operator reminder: the host holds both the ciphertext and kms:Decrypt, so the
 	// CMK policy MUST grant Decrypt only under a kms:RecipientAttestation (PCR0)
 	// condition and MUST NOT grant an unconditioned Decrypt. See docs/kms-attestation-policy.md.
-	slog.Info("startup.kms_policy_reminder",
-		"detail", "KMS key policy must deny non-attested Decrypt (kms:RecipientAttestation:PCR0 condition, no unconditioned Decrypt); see docs/kms-attestation-policy.md")
+	//
+	// Opt-in verification: KMS_POLICY_CANARY_PATH names a throwaway ciphertext under the
+	// same CMK. It is read here, before the KMS client exists, so a bad path stops
+	// startup early; keyload.Run then proves a plain Decrypt of it is denied.
+	canaryPath, canarySet := os.LookupEnv("KMS_POLICY_CANARY_PATH")
+	canary, err := loadCanary(canaryPath, canarySet)
+	if err != nil {
+		log.Fatalf("Failed to load KMS policy canary: %v", err)
+	}
+	slog.Info("startup.kms_policy_reminder", "detail", kmsPolicyReminder(canary != nil))
+	var loadOpts []keyload.Option
+	if canary != nil {
+		loadOpts = append(loadOpts, keyload.WithPolicyCanary(canary))
+	}
 	region := cmp.Or(os.Getenv("AWS_REGION"), "us-east-1")
 	logging.Debug("Loading CA key into enclave (host-mediated attested KMS decrypt)...")
 	loadCtx, loadCancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -122,12 +183,33 @@ func main() {
 		loadCancel()
 		log.Fatalf("Failed to initialize KMS client: %v", err)
 	}
-	if err := keyload.Run(loadCtx, enclaveClient, kmsDecrypter); err != nil {
+	if err := keyload.Run(loadCtx, enclaveClient, kmsDecrypter, loadOpts...); err != nil {
 		loadCancel()
 		log.Fatalf("Failed to load CA key into enclave: %v", err)
 	}
 	loadCancel()
 	logging.Debug("Enclave CA key loaded successfully")
+
+	// The enclave signs whatever reaches its VSOCK port and cannot re-authorize
+	// (docs/THREAT-MODEL.md SIGN-1); only cerberus-vsock-watch's enforcing LSM
+	// gate stops other local accounts from connecting to it directly. Checked
+	// after the key load so vsock-watch (ordered Before= this unit) has had every
+	// chance to arm the gate. Advisory only: never fatal, never blocks startup.
+	gatePath := cmp.Or(os.Getenv("CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE"), constants.VsockWatchLSMStatusFile)
+	gateState, gateErr := readVsockGateState(gatePath)
+	if gateState == constants.VsockWatchLSMEnforce {
+		slog.Info("startup.vsock_enforced", "path", gatePath)
+	} else {
+		attrs := []any{
+			"state", gateState,
+			"path", gatePath,
+			"detail", "nothing is known to stop other local accounts from connecting to the enclave's VSOCK port and asking it to sign certificates for any principal; run cerberus-vsock-watch with --lsm-monitor --lsm-enforce (docs/vsock-connect-detection.md §4.6, docs/THREAT-MODEL.md SIGN-1)",
+		}
+		if gateErr != nil {
+			attrs = append(attrs, "error", gateErr)
+		}
+		slog.Warn("startup.vsock_unenforced", attrs...)
+	}
 
 	// --- 4. Initialize LDAP backends (optional) ---
 	// One Client per configured backend. Refuse to start if any initial

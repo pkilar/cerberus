@@ -87,6 +87,7 @@ This is the user-facing component that runs on the parent EC2 instance.
   - **Environment Variables**:
     - `CONFIG_PATH`: Path to config.yaml (default: `configs/config.yaml`)
     - `AWS_REGION`: AWS region for the host's attested KMS `Decrypt` during CA-key load (default: `us-east-1`)
+    - `KMS_POLICY_CANARY_PATH`: optional path to a throwaway ciphertext under the CA key's CMK; when set, startup proves the key policy denies a non-attested `Decrypt` before the CA key is released (see `docs/kms-attestation-policy.md`)
     - `CERBERUS_SIGNER_ENDPOINT`: Override the signer dial target as `scheme://addr` (e.g. `vsock://16:5000`, `tcp://127.0.0.1:5000`, `unix:///run/usbhsm.sock`); unset → the compile-time VSOCK CID `16` / port `5000`
     - `RATE_LIMIT_RPS`: Per-principal rate limit in requests per second (default: `5`)
     - `RATE_LIMIT_BURST`: Per-principal burst allowance (default: `10`)

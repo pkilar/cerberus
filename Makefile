@@ -41,36 +41,92 @@ vsock-watch:
 	CGO_ENABLED=0 go build $(LDFLAGS_VERSION) -o bin/cerberus-vsock-watch ./cmd/cerberus-vsock-watch
 	@echo "  -> bin/cerberus-vsock-watch"
 
-# Regenerate vsockwatch/ebpf/src/vsock_connect.bpf.o from source. Requires
-# clang with a BPF target (any recent clang) and the host's C library UAPI
-# headers (linux/bpf.h, linux/types.h, linux/vm_sockets.h) — no libbpf-dev,
-# no kernel BTF/vmlinux.h, no bpftool: see vsock_connect.c's header comment
-# for why this program deliberately avoids CO-RE. The resulting object is
-# eBPF bytecode (a virtual ISA), so it is portable across host architectures
-# (x86_64/aarch64) without a separate build per arch — but it has NOT been
-# load-tested against a live kernel as part of this change; see
-# docs/vsock-connect-detection.md §6 before deploying a regenerated object.
+# --- eBPF objects: build recipe and provenance --------------------------------
+#
+# vsockwatch/ebpf/src/*.bpf.o are committed and go:embed'd, so the repository
+# must be able to prove each one is what its .c source produces. Two things make
+# that checkable (see vsock-watch-bpf-check below):
+#   * The recipe is deterministic. -fdebug-prefix-map=<src dir>=. keeps the build
+#     directory out of the BTF line info (the one place an absolute path
+#     survives), and `llvm-strip -g` drops the DWARF -- cilium/ebpf only reads
+#     BTF, and DWARF would pull in host-specific header paths. With those two,
+#     the same clang on any directory or distro emits byte-identical objects.
+#   * The compiler is pinned: BPF_CLANG_VERSION is the clang whose output the
+#     committed objects are built with, and the CI job (bpf-objects in
+#     .github/workflows/go.yml) installs exactly that. A different clang version
+#     can legitimately emit different bytes; the check then fails naming both
+#     versions instead of guessing.
+# The enclave CID/port are NOT in the C sources: the Go loader rewrites them from
+# the constants package (vsockwatch/ebpf/constants.go), so there is nothing here
+# to keep in sync with it.
+BPF_CLANG ?= clang
+BPF_LLVM_STRIP ?= llvm-strip
+BPF_LLVM_OBJDUMP ?= llvm-objdump
+BPF_CLANG_VERSION := 18.1.3
+BPF_SRC_DIR := vsockwatch/ebpf/src
+BPF_OBJECTS := vsock_connect vsock_lsm
+
+# bpf_build builds $(1).c into $(2)/$(1).bpf.o. Requires clang with a BPF target
+# and the host libc's UAPI headers (linux/bpf.h, linux/types.h) -- no libbpf-dev,
+# no kernel BTF/vmlinux.h, no bpftool: see vsock_connect.c's header comment for
+# why these programs avoid CO-RE. The result is eBPF bytecode (a virtual ISA),
+# portable across x86_64/aarch64 hosts without a per-arch build. It runs in a
+# subshell so its `cd` does not leak into the caller: vsock-watch-bpf-check calls
+# it in a loop and then compares against paths relative to the repository root.
+define bpf_build
+(cd $(BPF_SRC_DIR) && $(BPF_CLANG) -target bpf -O2 -g -Wall -Wextra \
+	-fdebug-prefix-map="$$(pwd)"=. \
+	$$(test -d /usr/include/$$(uname -m)-linux-gnu && echo -I/usr/include/$$(uname -m)-linux-gnu) \
+	-c $(1).c -o $(2)/$(1).bpf.o && $(BPF_LLVM_STRIP) -g $(2)/$(1).bpf.o)
+endef
+
+# Regenerate vsockwatch/ebpf/src/vsock_connect.bpf.o (the detective tracepoint
+# probe). Use the pinned clang (BPF_CLANG_VERSION) or vsock-watch-bpf-check will
+# flag the result; it has NOT been load-tested against a live kernel as part of
+# any regeneration -- see docs/vsock-connect-detection.md §6 before deploying.
 vsock-watch-bpf:
 	@echo "Regenerating vsockwatch/ebpf/src/vsock_connect.bpf.o..."
-	cd vsockwatch/ebpf/src && clang -target bpf -O2 -g -Wall -Wextra \
-		$$(test -d /usr/include/$$(uname -m)-linux-gnu && echo -I/usr/include/$$(uname -m)-linux-gnu) \
-		-c vsock_connect.c -o vsock_connect.bpf.o
+	$(call bpf_build,vsock_connect,$(CURDIR)/$(BPF_SRC_DIR))
 	@echo "  -> vsockwatch/ebpf/src/vsock_connect.bpf.o (verify with: go test ./vsockwatch/ebpf/...)"
 
-# Regenerate vsockwatch/ebpf/src/vsock_lsm.bpf.o from source — the opt-in
-# preventive LSM gate (docs/vsock-connect-detection.md §4.6), a SEPARATE
-# object from vsock_connect.bpf.o above (different program type, different
-# attach mechanism, independent failure domain). Same minimal-header build as
-# vsock-watch-bpf; see vsock_lsm.c's header comment for what's genuinely
-# unconfirmed against a live kernel (BTF attach-point naming, parameter type
-# compatibility) and MUST be verified on real hardware before enabling
+# Regenerate vsockwatch/ebpf/src/vsock_lsm.bpf.o -- the opt-in preventive LSM gate
+# (docs/vsock-connect-detection.md §4.6), a SEPARATE object from the above
+# (different program type and attach mechanism, independent failure domain). See
+# vsock_lsm.c's header comment for what is genuinely unconfirmed against a live
+# kernel and MUST be verified on real hardware before enabling
 # --lsm-monitor/--lsm-enforce.
 vsock-watch-lsm-bpf:
 	@echo "Regenerating vsockwatch/ebpf/src/vsock_lsm.bpf.o..."
-	cd vsockwatch/ebpf/src && clang -target bpf -O2 -g -Wall -Wextra \
-		$$(test -d /usr/include/$$(uname -m)-linux-gnu && echo -I/usr/include/$$(uname -m)-linux-gnu) \
-		-c vsock_lsm.c -o vsock_lsm.bpf.o
+	$(call bpf_build,vsock_lsm,$(CURDIR)/$(BPF_SRC_DIR))
 	@echo "  -> vsockwatch/ebpf/src/vsock_lsm.bpf.o (verify with: go test ./vsockwatch/ebpf/...)"
+
+# Rebuild every eBPF object into a temp dir and require it to be byte-identical
+# to the committed one. A byte-for-byte compare is sound because the recipe above
+# is reproducible (same clang => same bytes, regardless of directory or distro);
+# on a mismatch the disassembly diff is printed to show what actually changed.
+# Fails when the clang version differs from BPF_CLANG_VERSION, since then a diff
+# may be a compiler difference rather than a stale object.
+vsock-watch-bpf-check:
+	@have=$$($(BPF_CLANG) --version | sed -n 's/.*clang version \([0-9][0-9.]*\).*/\1/p' | head -n1); \
+	if [ "$$have" != "$(BPF_CLANG_VERSION)" ]; then \
+		echo "vsock-watch-bpf-check: $(BPF_CLANG) is clang $$have, the committed objects are built with clang $(BPF_CLANG_VERSION)." >&2; \
+		echo "  Install clang $(BPF_CLANG_VERSION) (CI: .github/workflows/go.yml, job bpf-objects) or set BPF_CLANG=/path/to/clang-18." >&2; \
+		exit 2; \
+	fi; \
+	tmp=$$(mktemp -d) && trap 'rm -rf "$$tmp"' EXIT && rc=0; \
+	for o in $(BPF_OBJECTS); do \
+		$(call bpf_build,$$o,$$tmp) || exit 1; \
+		if cmp -s "$$tmp/$$o.bpf.o" "$(BPF_SRC_DIR)/$$o.bpf.o"; then \
+			echo "  ok       $$o.bpf.o"; \
+		else \
+			echo "  STALE    $$o.bpf.o differs from a fresh build of $$o.c (diff below: committed vs fresh)" >&2; \
+			$(BPF_LLVM_OBJDUMP) -d --no-show-raw-insn "$(BPF_SRC_DIR)/$$o.bpf.o" > "$$tmp/committed.dis"; \
+			$(BPF_LLVM_OBJDUMP) -d --no-show-raw-insn "$$tmp/$$o.bpf.o" > "$$tmp/fresh.dis"; \
+			diff "$$tmp/committed.dis" "$$tmp/fresh.dis" >&2 || true; \
+			rc=1; \
+		fi; \
+	done; \
+	[ $$rc -eq 0 ] || { echo "Regenerate with: make vsock-watch-bpf vsock-watch-lsm-bpf" >&2; exit $$rc; }
 
 # Run all tests
 test:
@@ -102,6 +158,8 @@ test-cssh:
 	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_secrets_argv_test.sh; fi
 	bash tests/cssh_argparse_test.sh
 	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_argparse_test.sh; fi
+	bash tests/cssh_https_terminal_test.sh
+	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_https_terminal_test.sh; fi
 
 # Run tests with coverage
 test-coverage:
@@ -234,4 +292,4 @@ packages-all:
 		echo "==> $$t"; ./packaging/build-in-container.sh $$t --lint || exit 1; \
 	done
 
-.PHONY: all build stress test test-cssh test-coverage upgrade-deps upgrade-deps-patch clean eif eif-amd64 eif-arm64 run-api run-enclave-debug package-targets packages-all
+.PHONY: all build stress vsock-watch vsock-watch-bpf vsock-watch-lsm-bpf vsock-watch-bpf-check test test-cssh test-coverage upgrade-deps upgrade-deps-patch clean eif eif-amd64 eif-arm64 run-api run-enclave-debug package-targets packages-all

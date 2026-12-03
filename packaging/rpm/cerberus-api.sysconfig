@@ -10,6 +10,15 @@ CONFIG_PATH=/etc/cerberus/config.yaml
 # AWS region for the host's attested KMS Decrypt during CA-key load.
 AWS_REGION=us-east-1
 
+# Optional startup check that the KMS key policy denies a NON-attested Decrypt.
+# Point this at a throwaway ciphertext encrypted under the SAME KMS key as the CA
+# key (never the CA-key ciphertext itself). Before the CA key is released to the
+# enclave, the API tries a plain Decrypt of it: AccessDenied passes; a successful
+# Decrypt, or any other error (throttling, network, wrong key), aborts startup.
+# Unset = check off. Make one with the `aws kms encrypt` recipe in
+# docs/kms-attestation-policy.md. Max 64 KiB; the file must exist and be non-empty.
+# KMS_POLICY_CANARY_PATH=/etc/cerberus/kms-policy-canary.enc
+
 # Override the signer dial target (default: the compile-time VSOCK CID 16 /
 # port 5000 in constants/). Accepts scheme://addr — e.g. vsock://16:5000,
 # tcp://127.0.0.1:5000, or unix:///run/usbhsm.sock.
@@ -17,3 +26,10 @@ AWS_REGION=us-east-1
 
 # Enable debug-level logging (true/false).
 # DEBUG=false
+
+# Where cerberus-vsock-watch publishes its LSM gate's effective mode. Read once
+# after the CA key load: unless it says "enforce", the API logs
+# startup.vsock_unenforced, because any local account can then connect to the
+# enclave's VSOCK port and ask it to sign certificates directly. Change it only
+# if cerberus-vsock-watch's CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE is changed too.
+# CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE=/run/cerberus-vsock-watch/lsm-status

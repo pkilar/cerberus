@@ -8,8 +8,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -225,4 +228,112 @@ func TestReplayHistoryDoesNotLimitRenewalAttempts(t *testing.T) {
 	if result := b.renew(context.Background(), request{Serial: 4, Challenge: challenge}); result.Error != "local certificate authentication failed" {
 		t.Fatalf("evicted replay: %s", result.Error)
 	}
+}
+
+// renewWithChange runs one renewal against a stub cssh that returns a certificate
+// built from the original by mutate, signed by the same CA with a new serial.
+// Everything but what mutate changes is identical to the original, so a refusal
+// can only come from that change.
+func renewWithChange(t *testing.T, mutate func(*ssh.Certificate)) response {
+	t.Helper()
+	_, private, _ := ed25519.GenerateKey(rand.Reader)
+	signer, _ := ssh.NewSignerFromKey(private)
+	_, caPrivate, _ := ed25519.GenerateKey(rand.Reader)
+	ca, _ := ssh.NewSignerFromKey(caPrivate)
+	original := &ssh.Certificate{
+		Key: signer.PublicKey(), KeyId: "user", Serial: 7, CertType: ssh.UserCert,
+		ValidPrincipals: []string{"alice", "bob"},
+		ValidBefore:     uint64(time.Now().Add(time.Hour).Unix()),
+		Permissions: ssh.Permissions{
+			CriticalOptions: map[string]string{"source-address": "10.0.0.0/8", "force-command": "/bin/true"},
+			Extensions: map[string]string{
+				"permit-session-renewal@cerberus": "", "terminate-on-cert-expiry@cerberus": "", "permit-pty": "",
+			},
+		},
+	}
+	if err := original.SignCert(rand.Reader, ca); err != nil {
+		t.Fatal(err)
+	}
+
+	fresh := *original
+	fresh.Serial = 8
+	fresh.ValidPrincipals = slices.Clone(original.ValidPrincipals)
+	fresh.CriticalOptions = maps.Clone(original.CriticalOptions)
+	fresh.Extensions = maps.Clone(original.Extensions)
+	mutate(&fresh)
+	if err := fresh.SignCert(rand.Reader, ca); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	source := dir + "/source.pub"
+	if err := os.WriteFile(source, ssh.MarshalAuthorizedKey(&fresh), 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := dir + "/cssh.sh"
+	if err := os.WriteFile(script, []byte(`cssh() { cp "$TEST_CERT" "$CSSH_CERT_OUTPUT"; }`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_CERT", source)
+	b := bridge{original: original, signer: signer, script: script, principals: "alice", dir: dir}
+	challenge := append([]byte(challengePrefix), bytes.Repeat([]byte{9}, 32)...)
+	return b.renew(context.Background(), request{Serial: 7, Challenge: challenge})
+}
+
+func TestRenewalRefusesChangedPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*ssh.Certificate)
+		wantField string
+	}{
+		{"principal added", func(c *ssh.Certificate) { c.ValidPrincipals = append(c.ValidPrincipals, "root") }, "principals"},
+		{"principal removed", func(c *ssh.Certificate) { c.ValidPrincipals = c.ValidPrincipals[:1] }, "principals"},
+		{"principal remapped", func(c *ssh.Certificate) { c.ValidPrincipals[1] = "root" }, "principals"},
+		{"critical option value changed", func(c *ssh.Certificate) { c.CriticalOptions["source-address"] = "0.0.0.0/0" }, "critical_options"},
+		{"critical option dropped", func(c *ssh.Certificate) { delete(c.CriticalOptions, "force-command") }, "critical_options"},
+		{"critical option added", func(c *ssh.Certificate) { c.CriticalOptions["verify-required"] = "" }, "critical_options"},
+		{"extension dropped", func(c *ssh.Certificate) { delete(c.Extensions, "permit-pty") }, "extensions"},
+		{"extension added", func(c *ssh.Certificate) { c.Extensions["permit-port-forwarding"] = "" }, "extensions"},
+		{"extension value changed", func(c *ssh.Certificate) { c.Extensions["permit-pty"] = "x" }, "extensions"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			out := renewWithChange(t, tc.mutate)
+			if out.Error != "renewed certificate changed identity or policy" {
+				t.Fatalf("error = %q, want the generic policy-change refusal", out.Error)
+			}
+			if out.Certificate != "" || out.Signature != nil {
+				t.Fatal("refused renewal still returned a certificate or signature")
+			}
+			if got := logs.String(); !strings.Contains(got, "session.renew.policy_changed") || !strings.Contains(got, "field="+tc.wantField) {
+				t.Fatalf("log does not name the differing field %q: %s", tc.wantField, got)
+			}
+		})
+	}
+}
+
+func TestRenewalAcceptsSamePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ssh.Certificate)
+	}{
+		{"identical", func(*ssh.Certificate) {}},
+		{"principals reordered", func(c *ssh.Certificate) { slices.Reverse(c.ValidPrincipals) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out := renewWithChange(t, tc.mutate); out.Error != "" || out.Certificate == "" || out.Signature == nil {
+				t.Fatalf("same-policy renewal refused: %+v", out)
+			}
+		})
+	}
+}
+
+// captureLogs routes the default slog logger into a buffer for the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &buf
 }

@@ -38,6 +38,7 @@ type HealthMonitor struct {
 	probeInterval time.Duration
 	probeTimeout  time.Duration
 	state         atomic.Pointer[healthSnapshot]
+	staleReported atomic.Bool // whether /health last logged the snapshot as stale
 }
 
 // NewHealthMonitor constructs a HealthMonitor wired to signer with the
@@ -97,6 +98,13 @@ func (h *HealthMonitor) probe(parent context.Context) {
 		}
 	}
 	h.state.Store(snap)
+}
+
+// noteStale records whether /health found the snapshot stale and reports
+// whether that differs from what it found last time, so the handler logs a
+// transition once instead of on every request.
+func (h *HealthMonitor) noteStale(stale bool) (changed bool) {
+	return h.staleReported.Swap(stale) != stale
 }
 
 // Snapshot returns the most recent cached probe result, or nil if no probe

@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 
+	"github.com/pkilar/cerberus/constants"
 	"github.com/pkilar/cerberus/vsockwatch"
 )
 
@@ -156,6 +158,11 @@ type LSMGuard struct {
 	// ancestry check back toward "any process in this slice") and how its
 	// on-disk path/ancestor level are computed, not assumed.
 	APISlice string
+	// PublishMode, if set, is told the gate's EFFECTIVE mode (one of the
+	// constants.VsockWatchLSM* words): "enforce"/"monitor" only once the gate
+	// is attached, its policy is seeded and lsm_mode is written, and "off"
+	// whenever Run returns. nil is a no-op.
+	PublishMode func(mode string)
 	// PollInterval controls how often EnforceStatePath is re-checked.
 	// Defaults to defaultLSMPollInterval if zero. The cgroup pin itself is
 	// resolved once in Run (see resolveAPISliceCgroup), not on this
@@ -200,6 +207,10 @@ type LSMGuard struct {
 // non-nil, is called once the ring buffer reader is open — main.go does not
 // wire this into its shared readiness gate; see LSMGuard's doc comment.
 func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
+	// Any exit, including a load/attach failure, means the gate is not
+	// protecting anything: never leave a stale "enforce" behind.
+	defer g.publish(constants.VsockWatchLSMOff)
+
 	if err := features.HaveProgramType(cilium.LSM); err != nil {
 		return fmt.Errorf("vsockwatch/ebpf: BPF_PROG_TYPE_LSM unsupported on this kernel (needs CONFIG_BPF_LSM=y and \"bpf\" in the lsm= boot parameter): %w", err)
 	}
@@ -207,6 +218,10 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 	spec, err := cilium.LoadCollectionSpecFromReader(bytes.NewReader(lsmProgramObject))
 	if err != nil {
 		return fmt.Errorf("vsockwatch/ebpf: parsing embedded LSM object: %w", err)
+	}
+
+	if err := setEnclaveConstants(spec); err != nil {
+		return err
 	}
 
 	coll, err := cilium.NewCollection(spec)
@@ -304,6 +319,7 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 		return err
 	}
 	g.pinnedCgroup.Store(cg)
+	g.publish(modeWord(g.Enforce))
 	if g.sliceCgroupID == nil {
 		slicePath, _, perr := vsockwatch.SliceCgroupPath(g.Allowlist.CgroupRoot, g.APISlice)
 		if perr != nil {
@@ -493,6 +509,7 @@ func (g *LSMGuard) pollLoop(ctx context.Context, pw policyMapWriter, interval ti
 				} else {
 					lastMode = mode
 					g.enforceActive.Store(enforce)
+					g.publish(modeWord(enforce))
 					slog.Info("vsockwatch.lsm.mode_changed", "enforce", enforce)
 				}
 			}
@@ -500,9 +517,26 @@ func (g *LSMGuard) pollLoop(ctx context.Context, pw policyMapWriter, interval ti
 	}
 }
 
+// publish reports the effective mode to PublishMode, if wired.
+func (g *LSMGuard) publish(mode string) {
+	if g.PublishMode != nil {
+		g.PublishMode(mode)
+	}
+}
+
+func modeWord(enforce bool) string {
+	if enforce {
+		return constants.VsockWatchLSMEnforce
+	}
+	return constants.VsockWatchLSMMonitor
+}
+
 // readEnforceOverride reads path's content and parses it as a bool
 // ("true"/"false", whitespace-trimmed). ok is false — meaning "no change" —
-// if path is empty, the file doesn't exist, or its content doesn't parse.
+// if path is empty, the file doesn't exist, its content doesn't parse, or it
+// is group/world-writable (the runtime directory is traversable by other
+// local users, so the file's own mode is what keeps them from switching
+// enforcement off; the mode is read from the same open fd as the content).
 // This is deliberately fail-safe: a missing or malformed toggle file must
 // never be silently treated as "enable" or "disable", only as "leave alone".
 func readEnforceOverride(path string) (enforce bool, ok bool) {
@@ -511,7 +545,21 @@ func readEnforceOverride(path string) (enforce bool, ok bool) {
 	}
 	// #nosec G304 -- path is LSMGuard.EnforceStatePath, operator configuration
 	// (a systemd EnvironmentFile or CLI flag), not untrusted input.
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return false, false
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		slog.Warn("vsockwatch.lsm.enforce_state_file.insecure", "path", path,
+			"mode", strconv.FormatUint(uint64(fi.Mode().Perm()), 8))
+		return false, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 64))
 	if err != nil {
 		return false, false
 	}

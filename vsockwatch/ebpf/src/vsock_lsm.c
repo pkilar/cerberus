@@ -132,14 +132,12 @@ static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)BPF_FUNC_ri
 // spelled out here rather than included from a userspace libc header.
 #define AF_VSOCK 40
 
-// MUST match constants.EnclaveCID / constants.EnclaveListeningPort — see
-// vsock_connect.c's identical comment on these two #defines.
-#ifndef ENCLAVE_CID
-#define ENCLAVE_CID 16
-#endif
-#ifndef ENCLAVE_PORT
-#define ENCLAVE_PORT 5000
-#endif
+// The enclave's VSOCK CID and port are load-time constants, rewritten by the Go
+// loader from constants.EnclaveCID / constants.EnclaveListeningPort -- see
+// vsock_connect.c's identical comment. The compiled-in 0 is not the real
+// target by design.
+volatile const __u32 enclave_cid = 0;
+volatile const __u32 enclave_port = 0;
 
 // sizeof(struct sockaddr_vm) — see vsock_connect.c and vsockwatch/vsockaddr.go.
 #define SOCKADDR_VM_SIZE 16
@@ -276,7 +274,7 @@ int cerberus_lsm_check_connect(unsigned long long *ctx) {
     __u32 port, cid;
     __builtin_memcpy(&port, buf + 4, sizeof(port));
     __builtin_memcpy(&cid, buf + 8, sizeof(cid));
-    if (cid != ENCLAVE_CID || port != ENCLAVE_PORT) {
+    if (cid != enclave_cid || port != enclave_port) {
         return 0; // a vsock connect, but not to the enclave — not our concern
     }
 

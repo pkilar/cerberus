@@ -73,18 +73,14 @@ static void (*bpf_ringbuf_submit)(void *data, __u64 flags) = (void *)BPF_FUNC_ri
 // here rather than included.
 #define AF_VSOCK 40
 
-// The enclave's VSOCK CID and listening port. These MUST match
-// constants.EnclaveCID / constants.EnclaveListeningPort (constants/constants.go)
-// — kept as plain #defines (rather than reading them at runtime, which
-// BPF programs cannot easily do from Go-side config) so a site that ever
-// changes those constants must rebuild this object with matching -D flags;
-// see ebpf/Makefile.
-#ifndef ENCLAVE_CID
-#define ENCLAVE_CID 16
-#endif
-#ifndef ENCLAVE_PORT
-#define ENCLAVE_PORT 5000
-#endif
+// The enclave's VSOCK CID and listening port: load-time constants, NOT
+// literals. The Go loader (vsockwatch/ebpf/constants.go) rewrites these two
+// .rodata variables from constants.EnclaveCID / constants.EnclaveListeningPort
+// before the object is loaded, so the Go constants are the only copy and there
+// is nothing here to keep in sync. The compiled-in 0 is deliberately NOT the
+// real target; the loader refuses an object that lacks the variables.
+volatile const __u32 enclave_cid = 0;
+volatile const __u32 enclave_port = 0;
 
 // sizeof(struct sockaddr_vm): 2-byte family + 2-byte reserved + 4-byte port +
 // 4-byte cid + 1-byte flags + padding to sizeof(struct sockaddr) (16 bytes).
@@ -187,7 +183,7 @@ int handle_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
         __u32 port, cid;
         __builtin_memcpy(&port, buf + 4, sizeof(port));
         __builtin_memcpy(&cid, buf + 8, sizeof(cid));
-        if (cid != ENCLAVE_CID || port != ENCLAVE_PORT) {
+        if (cid != enclave_cid || port != enclave_port) {
             return 0; // a vsock connect, but not to the enclave — not our concern
         }
     }

@@ -126,6 +126,7 @@ The EC2 instance role must have permission to call `kms:Decrypt` on the KMS key 
 | ---------------------- | --------------------- | --------------------------------------------------------------------------------------------------------- |
 | `CONFIG_PATH`          | `configs/config.yaml` | Path to authorization config file                                                                         |
 | `AWS_REGION`           | `us-east-1`           | AWS region for the host's attested KMS `Decrypt` during CA-key load                                       |
+| `KMS_POLICY_CANARY_PATH` | — (check off)       | Optional. Path to a throwaway ciphertext under the **same CMK** as the CA key (max 64 KiB). When set, startup proves a non-attested `kms:Decrypt` is denied before the CA key is released to the enclave; see [KMS policy canary](kms-attestation-policy.md#startup-check-kms-policy-canary). A set-but-blank, missing, empty or oversize file refuses to start |
 | `CERBERUS_SIGNER_ENDPOINT` | —                 | Override the signer dial target as `scheme://addr` (e.g. `vsock://16:5000`, `tcp://127.0.0.1:5000`, `unix:///run/usbhsm.sock`). Unset → the compile-time VSOCK CID `16` / port `5000` in `constants/`. |
 | `RATE_LIMIT_RPS`       | `5`                   | Per-principal `/sign` rate limit, requests per second                                                     |
 | `RATE_LIMIT_BURST`     | `10`                  | Per-principal burst allowance                                                                             |
@@ -549,13 +550,32 @@ sudo /usr/libexec/cerberus/run-enclave.sh status
 
 Environment variables are managed via sysconfig files rather than inline in the systemd unit.
 
-**`/etc/sysconfig/cerberus-api`**: `CONFIG_PATH`, `AWS_REGION`, `CERBERUS_SIGNER_ENDPOINT` (optional), `DEBUG` (the keytab path is set in `config.yaml` via `keytab_path`, not here)
+**`/etc/sysconfig/cerberus-api`**: `CONFIG_PATH`, `AWS_REGION`, `KMS_POLICY_CANARY_PATH` (optional), `CERBERUS_SIGNER_ENDPOINT` (optional), `DEBUG`, `CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE` (optional; where it reads vsock-watch's LSM gate mode — see [Preventive LSM gate prerequisites](#preventive-lsm-gate-prerequisites)) (the keytab path is set in `config.yaml` via `keytab_path`, not here)
 
 **`/etc/sysconfig/cerberus-signer`**: `EIF_PATH`, `ENCLAVE_CID`, `ENCLAVE_CPU_COUNT`, `ENCLAVE_MEMORY_MIB`, `ENCLAVE_DEBUG` (the older `ARCH` variable was removed; `EIF_PATH` is now a single arch-less path — `/usr/share/cerberus/ssh-cert-signer.eif` — that operators populate post-install by renaming the per-arch build output)
 
-**`/etc/sysconfig/cerberus-vsock-watch`** (optional package): `CERBERUS_VSOCK_WATCH_EXE_PATH`, `_USERNAME`, `_UNIT` (the expected `ssh-cert-api` identity), `_AUDIT_LOG`, `_WEBHOOK_URL` (a Slack Incoming Webhook URL is auto-detected and formatted correctly), `_WEBHOOK_FORMAT` (force `slack` or `generic`), `_HEARTBEAT_URL`, `_HEARTBEAT_INTERVAL`, `_TAMPER_CHECK_INTERVAL`, `_DISABLE_EBPF`, `_BLOCK` — plus the preventive LSM gate's `_LSM_MONITOR`, `_LSM_ENFORCE` (requires `_LSM_MONITOR` also be set — a hard startup error otherwise; see [Preventive LSM gate prerequisites](#preventive-lsm-gate-prerequisites) below), `_API_SLICE` (the dedicated systemd slice the LSM gate pins its cgroup-ancestry check against; defaults to `<unit base name>.slice` derived from `_UNIT`), `_LSM_ENFORCE_STATE_FILE`, `_LSM_POLL_INTERVAL` (`docs/vsock-connect-detection.md` §4.6)
+**`/etc/sysconfig/cerberus-vsock-watch`** (optional package): `CERBERUS_VSOCK_WATCH_EXE_PATH`, `_USERNAME`, `_UNIT` (the expected `ssh-cert-api` identity), `_AUDIT_LOG`, `_WEBHOOK_URL` (a Slack Incoming Webhook URL is auto-detected and formatted correctly), `_WEBHOOK_FORMAT` (force `slack` or `generic`), `_HEARTBEAT_URL`, `_HEARTBEAT_INTERVAL`, `_TAMPER_CHECK_INTERVAL`, `_DISABLE_EBPF`, `_BLOCK` — plus the preventive LSM gate's `_LSM_MONITOR`, `_LSM_ENFORCE` (requires `_LSM_MONITOR` also be set — a hard startup error otherwise; see [Preventive LSM gate prerequisites](#preventive-lsm-gate-prerequisites) below), `_API_SLICE` (the dedicated systemd slice the LSM gate pins its cgroup-ancestry check against; defaults to `<unit base name>.slice` derived from `_UNIT`), `_LSM_ENFORCE_STATE_FILE`, `_LSM_STATUS_FILE` (where the gate's effective mode is published for `cerberus-api`), `_LSM_POLL_INTERVAL` (`docs/vsock-connect-detection.md` §4.6)
 
 #### Preventive LSM gate prerequisites
+
+**Until `--lsm-enforce` is on, any local account can reach the enclave.** The enclave signs whatever arrives on its
+VSOCK port and cannot tell `ssh-cert-api` from any other process, so on a host without the gate in enforce mode an
+unprivileged local user can connect to CID 16 port 5000 and obtain a certificate for any principal, bypassing
+Kerberos, Casbin and the rate limiter (`docs/THREAT-MODEL.md` `SIGN-1`). The detectors and `--lsm-monitor` alert on
+that connect; only `--lsm-enforce` denies it. Both services warn at startup while that is the case:
+
+| Event | Logged by | When |
+|---|---|---|
+| `vsockwatch.lsm.unenforced` (Warn) | `cerberus-vsock-watch` | `--lsm-enforce` is off |
+| `startup.vsock_unenforced` (Warn) | `cerberus-api`, after the CA key load | `/run/cerberus-vsock-watch/lsm-status` is missing or does not say `enforce` |
+| `startup.vsock_enforced` (Info) | `cerberus-api` | the status file says `enforce` |
+
+`cerberus-vsock-watch` writes that status file itself — `enforce`, `monitor` or `off` — and updates it when the runtime
+toggle changes the mode; it says `enforce` only once the gate is attached with its API-slice policy in place. The file
+lives in vsock-watch's `RuntimeDirectory`, so it disappears when that service stops. The directory is mode `0755` so
+`cerberus-api` can read it; vsock-watch ignores (and logs `vsockwatch.lsm.enforce_state_file.insecure` for) an
+`lsm-enforce` toggle file that is group- or world-writable, so the wider directory mode cannot let another account
+switch enforcement off.
 
 `--lsm-monitor`/`--lsm-enforce` (docs/vsock-connect-detection.md §4.6) need real kernel support beyond what the
 tracepoint detectors require — check before enabling either flag:
@@ -1116,6 +1136,10 @@ There is no longer a VSOCK KMS proxy. The host calls `kms:Decrypt` directly over
 | `KMS AccessDenied` in API logs                     | Instance role lacks `kms:Decrypt` or PCR mismatch         | Confirm the key policy requires `kms:RecipientAttestation:ImageSha384` matching the running EIF's PCR0 (see `pcr-manifest-<arch>.json`); confirm the instance role is the calling principal in the policy |
 | `CA key does not match pinned public key`          | Baked `ca_key.pub` does not match the decrypted `ca_key.enc` | The EIF's `ca_key.pub` and `ca_key.enc` are from different keypairs. Rebuild the EIF with a matched pair from a single `make encrypt-ca-key` run (the `CA_PUBLIC_KEY_PATH` pin is baked into the EIF, not host sysconfig). |
 | `CA_PUBLIC_KEY_PATH is set but empty`             | The EIF sets the variable to a blank value (e.g. an `ENV` whose path expanded to nothing) | Fix the `Dockerfile` `ENV` to point at the baked `ca_key.pub`, or remove the variable entirely to opt out of the pin, then rebuild the EIF. |
+| `keyload.canary.denied` (Info) at API start       | Healthy: a plain Decrypt of the canary was denied          | Nothing to do. The key policy refused a non-attested Decrypt and startup continued to `CompleteKeyLoad`. Reminder: this does not prove the PCR0 value is right (see [canary caveats](kms-attestation-policy.md#startup-check-kms-policy-canary)). |
+| `keyload.canary.decrypted` (Error); API exits      | The key policy ALLOWS a non-attested `Decrypt`             | The host (or anything with its instance role) can decrypt the CA key in the clear. Nothing was sent to the enclave. Fix the key policy: remove any unconditioned `kms:Decrypt` grant and require `kms:RecipientAttestation:PCR0` (see `docs/kms-attestation-policy.md`); a development policy with no `Condition` triggers this by design. Treat the CA key as exposed if this policy was ever live in production. |
+| `keyload.canary.inconclusive` (Error); API exits   | The canary Decrypt failed for a reason other than a policy denial | Read the `error` attribute. `IncorrectKeyException`: the canary was not encrypted under the CA key's CMK, so regenerate it with that key's ARN. Throttling / timeout / network: KMS was unreachable or busy, so the check could not run; fix connectivity and let systemd restart the service. No `KeyId` returned: unexpected KMS response, retry. Startup fails closed rather than skipping a check you asked for; unset `KMS_POLICY_CANARY_PATH` only if you deliberately want it off. |
+| `keyload.canary.unattested_load` (Error); API exits | The enclave loaded the CA key itself (development build, no `/dev/nsm`), so a non-attested `Decrypt` succeeded | Production must run an attested EIF. On a development enclave, unset `KMS_POLICY_CANARY_PATH`. |
 | `loadkey.ca_pubkey.unpinned` WARN in enclave logs | EIF built without `ca_key.pub` / `CA_PUBLIC_KEY_PATH`     | The packaged `Dockerfile` bakes the pin by default, so this should not appear for a standard build. If it does, the EIF was built without `ca_key.pub` (pin disabled) — rebuild with the public key present to enable the pin, or treat as benign if you intentionally opted out. |
 | Intermittent VSOCK failures                        | Resource exhaustion in enclave                             | Check enclave memory allocation (1024 MB minimum recommended)                                                                                      |
 
