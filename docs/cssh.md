@@ -39,7 +39,7 @@ export CERBERUS_CACERT=/etc/pki/ca-trust/source/anchors/cerberus-ca.pem
 
 | Variable              | Default                 | Purpose                                                         |
 | --------------------- | ----------------------- | --------------------------------------------------------------- |
-| `CERBERUS_URL`        | *(required)*            | Base URL of the signing API. `/sign` is appended.               |
+| `CERBERUS_URL`        | *(required)*            | Base URL of the signing API; must be `https://`. `/sign` is appended. |
 | `CERBERUS_CACERT`     | system trust            | CA bundle to trust for the API's TLS cert.                      |
 | `CSSH_PUBKEY`         | `~/.ssh/id_ed25519.pub` | Public key to sign. The matching private key must exist.        |
 | `CSSH_REFRESH_BEFORE` | `300`                   | Re-sign if cert expires within this many seconds.               |
@@ -101,6 +101,15 @@ principals work exactly as with Kerberos.
 The cached token file holds the access token and (if issued) a long-lived
 refresh token — protect it like any credential. Delete it to force a fresh
 browser login: `rm ~/.cache/cerberus/oidc-token.json`.
+
+All URLs `cssh` contacts must be `https://`: `CERBERUS_URL` / `--url`, the OIDC
+issuer, and the device-authorization and token endpoints its discovery document
+names. Any other scheme (`http://`, `file://`, none) is refused with an error
+before anything is sent, and `curl` is additionally pinned to https for both the
+request and any redirect (`--proto '=https' --proto-redir '=https'`). There is no
+opt-out; put a TLS-terminating proxy in front of a test server instead. Text
+that comes from the server or the IdP (error messages, the device-flow URL and
+code) is stripped of terminal control characters before it is printed.
 
 Bearer tokens, refresh tokens, device codes and the client secret are never
 passed to `curl` or `jq` as command-line arguments, where any local user could
@@ -417,6 +426,15 @@ to the privileged session supervisor. Authentication, certificate issuance, and
 proof of ownership of the original SSH key take place on your local workstation.
 Keep your local Kerberos ticket or OIDC authentication available. An encrypted
 private key must be unlocked in your local ssh-agent.
+
+Renewal never prompts. The workstation helper runs `cssh` without a terminal while
+the session is open, so with OIDC it may use a cached token or refresh it silently,
+but it never starts the interactive device sign-in; a remote peer that can ask for
+renewals cannot make sign-in prompts appear on your workstation. If the cached token
+has expired and cannot be refreshed, the renewal fails and the existing deadline
+stays in effect. Run `cssh --oauth --sign-only` in a terminal to sign in again,
+then retry `cssh --extend`. (The helper marks this mode by setting
+`CSSH_CERT_OUTPUT`, an internal variable; do not set it yourself.)
 
 Install the architecture-specific `cerberus-client` package, including
 `/usr/bin/cerberus-session`, on the workstation. The helper creates a private

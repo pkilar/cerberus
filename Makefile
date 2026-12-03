@@ -102,6 +102,8 @@ test-cssh:
 	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_secrets_argv_test.sh; fi
 	bash tests/cssh_argparse_test.sh
 	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_argparse_test.sh; fi
+	bash tests/cssh_https_terminal_test.sh
+	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_https_terminal_test.sh; fi
 
 # Run tests with coverage
 test-coverage:

@@ -44,7 +44,8 @@
 # With CERBERUS_URL unset, cssh errors clearly rather than guessing an endpoint.
 #
 # ── Environment variables ────────────────────────────────────────────────────
-#   CERBERUS_URL          Base URL of the signing API (required; /sign appended).
+#   CERBERUS_URL          Base URL of the signing API (required; must be https://;
+#                         /sign appended).
 #   CERBERUS_CACERT       CA bundle to trust for the API's TLS cert (optional;
 #                         defaults to the system trust store).
 #   CSSH_PUBKEY           Public key to sign (default ~/.ssh/id_ed25519.pub).
@@ -67,7 +68,8 @@
 # renewed silently, so you approve once and then ssh/scp/rsync for as long as the
 # refresh token lives. Requires jq and curl (already cssh dependencies).
 #
-#   CSSH_OIDC_ISSUER      OIDC issuer URL (required for OIDC; discovery base).
+#   CSSH_OIDC_ISSUER      OIDC issuer URL (required for OIDC; discovery base; must
+#                         be https://, as must the endpoints discovery returns).
 #   CSSH_OIDC_CLIENT_ID   OAuth public client ID registered for the device flow.
 #   CSSH_OIDC_SCOPE       Scopes to request. Default
 #                         "openid profile email groups offline_access"
@@ -119,6 +121,42 @@
 # this file is sourced — is clearer and avoids per-call define/unset bookkeeping.
 # They are only invoked when the caller opts into OIDC (CSSH_AUTH=oidc / --oauth)
 # AND a fresh certificate is actually needed.
+
+# _cssh_require_https refuses any URL that is not https://. cssh sends bearer
+# tokens, client secrets and Kerberos negotiation to the URLs it is configured
+# with and to the endpoints an IdP's discovery document names, so a plain-http
+# (or scheme-less, or file://) URL must never get that far. No opt-out.
+#   $1 = what the URL is (for the message)   $2 = the URL
+# Prints an error and returns 1 when the scheme is anything else.
+_cssh_require_https() {
+    case "$2" in
+        [Hh][Tt][Tt][Pp][Ss]://?*) return 0 ;;
+    esac
+    printf 'cssh: %s must be an https:// URL (got "%s")\n' "$1" "$(printf '%s' "$2" | _cssh_clean_line)" >&2
+    return 1
+}
+
+# _cssh_clean filters stdin so text from the server or the IdP can be printed to
+# a terminal: ANSI CSI and OSC escape sequences are removed whole, then every
+# remaining C0 control character (including a bare ESC, BEL and CR) except
+# newline and tab, and DEL. Without it an error body or a verification URL could
+# carry sequences that rewrite the screen, set the title or fake a prompt.
+_cssh_clean() {
+    local _esc _bel
+    _esc=$(printf '\033')
+    _bel=$(printf '\007')
+    LC_ALL=C sed \
+        -e "s#${_esc}\\[[0-9;:<=>?]*[ -/]*[@-~]##g" \
+        -e "s#${_esc}\\][^${_bel}]*${_bel}##g" \
+        -e "s#${_esc}\\][^${_esc}]*${_esc}\\\\##g" \
+        | LC_ALL=C tr -d '\000-\010\013-\037\177'
+}
+
+# _cssh_clean_line is _cssh_clean for a value that belongs on one line (a URL, a
+# user code): newlines go too, so it cannot start a fake line of its own.
+_cssh_clean_line() {
+    _cssh_clean | LC_ALL=C tr -d '\n'
+}
 
 # _cssh_curl_cfg prints one line of curl config-file syntax, `OPTION = "VALUE"`,
 # for feeding to `curl -K -` on a pipe. This is how cssh gives curl anything
@@ -204,9 +242,11 @@ _cssh_oidc_store() {
 # token. Requires CSSH_OIDC_ISSUER and CSSH_OIDC_CLIENT_ID.
 #   $1 = force (1 = skip the cached access token; renew via refresh_token, else
 #        run the device flow). Used by the sign path's 401 retry.
-#   $2 = non-interactive (1 = return the cached, unexpired token or fail; never
-#        refresh, never start the device flow). Used by the cache-check policy
-#        probe.
+#   $2 = non-interactive: 0 = may prompt. 1 = return the cached, unexpired token
+#        or fail; never refresh, never start the device flow (the cache-check
+#        policy probe). 2 = no device flow: a silent refresh is allowed, but if
+#        that is not enough, fail instead of prompting (the renewal bridge, which
+#        runs unattended while a remote session is open).
 _cssh_oidc_token() {
     local _force="${1:-0}" _noninteractive="${2:-0}"
     local _issuer="${CSSH_OIDC_ISSUER:-}" _cid="${CSSH_OIDC_CLIENT_ID:-}"
@@ -222,6 +262,7 @@ _cssh_oidc_token() {
         printf 'cssh: OIDC auth needs CSSH_OIDC_ISSUER and CSSH_OIDC_CLIENT_ID (set them in /etc/profile.d/cerberus-env.sh)\n' >&2
         return 1
     fi
+    _cssh_require_https CSSH_OIDC_ISSUER "$_issuer" || return 1
 
     local _dir="${XDG_CACHE_HOME:-$HOME/.cache}/cerberus"
     local _file="$_dir/oidc-token.json"
@@ -257,11 +298,15 @@ _cssh_oidc_token() {
         return 1
     fi
     [ "$_match" -eq 1 ] && _cached_refresh=$(jq -r '.refresh_token // empty' "$_file" 2>/dev/null)
+    if [ "$_noninteractive" -eq 2 ] && [ -z "$_cached_refresh" ]; then
+        printf 'cssh: OIDC sign-in is needed but this is a non-interactive renewal; run cssh --oauth in a terminal\n' >&2
+        return 1
+    fi
 
     # OIDC discovery — locate the device-authorization and token endpoints.
     _tmp=$(mktemp "${TMPDIR:-/tmp}/cssh-oidc.XXXXXX") || return 1
     _code=$(
-        set -- --silent --show-error -o "$_tmp" -w '%{http_code}'
+        set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         curl "$@" "${_issuer%/}/.well-known/openid-configuration"
     )
@@ -274,6 +319,12 @@ _cssh_oidc_token() {
     _tok_ep=$(jq -r '.token_endpoint // empty' "$_tmp" 2>/dev/null)
     if [ -z "$_dev_ep" ] || [ -z "$_tok_ep" ]; then
         printf 'cssh: issuer advertises no device_authorization_endpoint (device flow unsupported)\n' >&2
+        rm -f "$_tmp"; return 1
+    fi
+    # The discovery document is the IdP's to write, and these endpoints receive
+    # the refresh token, client secret and device code.
+    if ! _cssh_require_https "OIDC device_authorization_endpoint" "$_dev_ep" \
+        || ! _cssh_require_https "OIDC token_endpoint" "$_tok_ep"; then
         rm -f "$_tmp"; return 1
     fi
 
@@ -290,7 +341,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: OIDC refresh request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error -o "$_tmp" -w '%{http_code}' -K -
+            set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_cfg" | curl "$@" "$_tok_ep"
         )
@@ -303,6 +354,11 @@ _cssh_oidc_token() {
         printf 'cssh: OIDC refresh failed (HTTP %s); falling back to device login\n' "$_code" >&2
     fi
 
+    if [ "$_noninteractive" -eq 2 ]; then
+        printf 'cssh: OIDC refresh failed and a non-interactive renewal cannot start a device login; run cssh --oauth in a terminal\n' >&2
+        rm -f "$_tmp"; return 1
+    fi
+
     # 3) Device Authorization Grant.
     _dcfg=$(
         _cssh_curl_cfg data-urlencode "client_id=$_cid" || exit 1
@@ -311,20 +367,22 @@ _cssh_oidc_token() {
         if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
     ) || { printf 'cssh: device authorization request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
     _code=$(
-        set -- --silent --show-error -o "$_tmp" -w '%{http_code}' -K -
+        set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         printf '%s\n' "$_dcfg" | curl "$@" "$_dev_ep"
     )
     if [ "$_code" != 200 ]; then
-        local _e; _e=$(jq -r '.error_description // .error // empty' "$_tmp" 2>/dev/null)
+        local _e; _e=$(jq -r '.error_description // .error // empty' "$_tmp" 2>/dev/null | _cssh_clean_line)
         printf 'cssh: device authorization request failed (HTTP %s): %s\n' "$_code" "${_e:-unknown}" >&2
         rm -f "$_tmp"; return 1
     fi
     local _device_code _user_code _vuri _vuri_complete _interval _expires
     _device_code=$(jq -r '.device_code // empty' "$_tmp" 2>/dev/null)
-    _user_code=$(jq -r '.user_code // empty' "$_tmp" 2>/dev/null)
-    _vuri=$(jq -r '.verification_uri // .verification_url // empty' "$_tmp" 2>/dev/null)
-    _vuri_complete=$(jq -r '.verification_uri_complete // empty' "$_tmp" 2>/dev/null)
+    # What is shown to the user comes from the IdP; strip terminal control
+    # sequences before it reaches the screen.
+    _user_code=$(jq -r '.user_code // empty' "$_tmp" 2>/dev/null | _cssh_clean_line)
+    _vuri=$(jq -r '.verification_uri // .verification_url // empty' "$_tmp" 2>/dev/null | _cssh_clean_line)
+    _vuri_complete=$(jq -r '.verification_uri_complete // empty' "$_tmp" 2>/dev/null | _cssh_clean_line)
     _interval=$(jq -r '.interval // 5' "$_tmp" 2>/dev/null)
     _expires=$(jq -r '.expires_in // 600' "$_tmp" 2>/dev/null)
     case "$_interval" in ''|*[!0-9]*) _interval=5 ;; esac
@@ -338,13 +396,16 @@ _cssh_oidc_token() {
     [ -n "$_vuri_complete" ] && printf 'cssh: (or open this direct link, code pre-filled)\n\n    %s\n\n' "$_vuri_complete" >&2
     case "${CSSH_OIDC_OPEN:-0}" in
         1|true|yes|on|TRUE|YES|ON)
+            # Hand the browser opener only an https URL: the IdP chose this one.
             local _opener
-            for _opener in xdg-open open sensible-browser; do
-                if command -v "$_opener" >/dev/null 2>&1; then
-                    "$_opener" "${_vuri_complete:-$_vuri}" >/dev/null 2>&1 &
-                    break
-                fi
-            done
+            if _cssh_require_https "OIDC verification URL" "${_vuri_complete:-$_vuri}" 2>/dev/null; then
+                for _opener in xdg-open open sensible-browser; do
+                    if command -v "$_opener" >/dev/null 2>&1; then
+                        "$_opener" "${_vuri_complete:-$_vuri}" >/dev/null 2>&1 &
+                        break
+                    fi
+                done
+            fi
             ;;
     esac
     printf 'cssh: waiting for authorization (Ctrl-C to abort)...\n' >&2
@@ -363,7 +424,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: device token request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error -o "$_tmp" -w '%{http_code}' -K -
+            set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_pcfg" | curl "$@" "$_tok_ep"
         )
@@ -379,7 +440,7 @@ _cssh_oidc_token() {
             slow_down) _interval=$((_interval + 5)) ;;
             access_denied) printf 'cssh: authorization denied at the identity provider\n' >&2; rm -f "$_tmp"; return 1 ;;
             expired_token) printf 'cssh: device code expired; run cssh --oauth again\n' >&2; rm -f "$_tmp"; return 1 ;;
-            *) printf 'cssh: OIDC token error: %s\n' "${_err:-HTTP $_code}" >&2; rm -f "$_tmp"; return 1 ;;
+            *) printf 'cssh: OIDC token error: %s\n' "$(printf '%s' "${_err:-HTTP $_code}" | _cssh_clean_line)" >&2; rm -f "$_tmp"; return 1 ;;
         esac
     done
 }
@@ -406,7 +467,7 @@ _cssh_policy_fingerprint() {
     local _resp _code
     _resp=$(mktemp "${TMPDIR:-/tmp}/cssh-policy.XXXXXX" 2>/dev/null) || return 0
     _code=$(
-        set -- --silent --max-time 5 -o "$_resp" -w '%{http_code}'
+        set -- --silent --max-time 5 --proto '=https' --proto-redir '=https' -o "$_resp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         if [ -n "$_hdr" ]; then
             set -- "$@" -K -
@@ -635,6 +696,10 @@ EOF
         unset -f _cssh_check_krb
         return 2
     fi
+    if ! _cssh_require_https "CERBERUS_URL (or --url)" "$cerberus_url"; then
+        unset -f _cssh_check_krb
+        return 2
+    fi
     local privkey="${pubkey%.pub}"
 
     # Auto-generate an ed25519 keypair when NEITHER half exists, so a first-time
@@ -840,9 +905,14 @@ EOF
         # Resolve the Authorization credential. Kerberos uses curl's SPNEGO
         # negotiate; OIDC obtains a bearer token via the device flow (cached and
         # silently refreshed) and sends it as an Authorization: Bearer header.
-        local auth_header="" token=""
+        # The renewal bridge sets CSSH_CERT_OUTPUT: it runs cssh unattended while a
+        # remote session is open, so it may refresh a token silently but must
+        # never start an interactive device login (a remote peer that can trigger
+        # renewals could otherwise spam sign-in prompts on this workstation).
+        local auth_header="" token="" oidc_mode=0
+        [ -z "${CSSH_CERT_OUTPUT:-}" ] || oidc_mode=2
         if [ "$auth_mode" = oidc ]; then
-            token=$(_cssh_oidc_token 0)
+            token=$(_cssh_oidc_token 0 "$oidc_mode")
             if [ $? -ne 0 ] || [ -z "$token" ]; then
                 unset -f _cssh_check_krb
                 return 1
@@ -879,6 +949,7 @@ EOF
                 set -- --silent --show-error \
                     -H 'Content-Type: application/json' \
                     --data-binary "$req_json" \
+                    --proto '=https' --proto-redir '=https' \
                     -o "$resp" -w '%{http_code}'
                 [ -n "$cacert" ] && set -- "$@" --cacert "$cacert"
                 if [ -n "$auth_header" ]; then
@@ -891,7 +962,7 @@ EOF
             curl_rc=$?
             if [ "$auth_mode" = oidc ] && [ "$curl_rc" -eq 0 ] && [ "$http_code" = 401 ] && [ "$sign_try" -eq 0 ]; then
                 sign_try=1
-                token=$(_cssh_oidc_token 1)
+                token=$(_cssh_oidc_token 1 "$oidc_mode")
                 if [ $? -eq 0 ] && [ -n "$token" ]; then
                     auth_header="Bearer $token"
                     continue
@@ -904,6 +975,7 @@ EOF
             local err
             err=$(jq -r '.error // empty' < "$resp" 2>/dev/null)
             [ -z "$err" ] && err=$(cat "$resp")
+            err=$(printf '%s' "$err" | _cssh_clean)   # server text: no terminal escapes
             printf 'cssh: signing failed (HTTP %s, curl=%d): %s\n' \
                 "$http_code" "$curl_rc" "$err" >&2
             rm -f "$resp"
@@ -1032,7 +1104,8 @@ EOF
         local resolved_login
         resolved_login=$(ssh -G "$@" 2>/dev/null | awk '/^user /{print $2; exit}')
         if [ "$resolved_login" != "$login_as" ]; then
-            printf 'cssh: certificate sets the login name; connecting as %s\n' "$login_as" >&2
+            printf 'cssh: certificate sets the login name; connecting as %s\n' \
+                "$(printf '%s' "$login_as" | _cssh_clean_line)" >&2
         fi
         set -- -o User="$login_as" "$@"
     fi
