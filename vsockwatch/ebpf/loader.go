@@ -26,6 +26,8 @@ import (
 
 	"context"
 	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/pkilar/cerberus/vsockwatch"
 )
@@ -43,6 +45,10 @@ type Watcher struct {
 	// opt-in reactive-kill response; see vsockwatch/block.go). Nil disables
 	// blocking, the default.
 	Blocker vsockwatch.Blocker
+	// DropPollInterval is how often the kernel-side ring-buffer drop counter
+	// is read (default 5s). A failed bpf_ringbuf_reserve silently loses an
+	// event, so any increase raises a tamper-class alert; see drops.go.
+	DropPollInterval time.Duration
 }
 
 // Run loads and attaches the program, then blocks reading ring buffer events
@@ -85,11 +91,27 @@ func (w *Watcher) Run(ctx context.Context, onReady func()) error {
 		return fmt.Errorf("vsockwatch/ebpf: embedded object has no events ring buffer map")
 	}
 
+	dropsMap, ok := coll.Maps["drops"]
+	if !ok {
+		return fmt.Errorf("vsockwatch/ebpf: embedded object has no drops map")
+	}
+
 	reader, err := ringbuf.NewReader(eventsMap)
 	if err != nil {
 		return fmt.Errorf("vsockwatch/ebpf: opening ring buffer reader: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
+
+	// Joined before coll.Close (deferred earlier, so it runs later): the
+	// monitor reads dropsMap and must not outlive it.
+	dropCtx, stopDrops := context.WithCancel(ctx)
+	var dropWG sync.WaitGroup
+	defer func() {
+		stopDrops()
+		dropWG.Wait()
+	}()
+	dm := &dropMonitor{read: perCPUDropCounter(dropsMap), program: "tracepoint", shipper: w.Shipper}
+	dropWG.Go(func() { dm.run(dropCtx, w.DropPollInterval) })
 
 	// ringbuf.Reader.Read blocks; unblock it on ctx cancellation by closing
 	// the reader from a side goroutine, matching cilium/ebpf's documented

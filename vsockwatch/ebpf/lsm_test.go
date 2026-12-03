@@ -104,6 +104,7 @@ func TestLSMObject_ParsesAsValidELF(t *testing.T) {
 		"lsm_active_slot": {cilium.Array, 1, 4, 4},
 		"lsm_mode":        {cilium.Array, 1, 4, 4},
 		"lsm_events":      {cilium.RingBuf, 1 << 16, 0, 0},
+		"drops":           {cilium.PerCPUArray, 1, 4, 8},
 	}
 	for name, want := range wantMaps {
 		m, ok := spec.Maps[name]

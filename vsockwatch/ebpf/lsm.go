@@ -167,6 +167,9 @@ type LSMGuard struct {
 	// the mode unchanged — deliberately fail-safe, never guessed. See
 	// readEnforceOverride.
 	EnforceStatePath string
+	// DropPollInterval is how often the kernel-side ring-buffer drop counter
+	// is read (default 5s); see drops.go.
+	DropPollInterval time.Duration
 
 	// enforceActive is a Go-side snapshot of the enforce mode this process
 	// itself last wrote to lsm_mode — read by the ring buffer consumer loop
@@ -233,11 +236,27 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 		return fmt.Errorf("vsockwatch/ebpf: embedded LSM object has no lsm_events ring buffer map")
 	}
 
+	dropsMap, ok := coll.Maps["drops"]
+	if !ok {
+		return fmt.Errorf("vsockwatch/ebpf: embedded LSM object has no drops map")
+	}
+
 	reader, err := ringbuf.NewReader(eventsMap)
 	if err != nil {
 		return fmt.Errorf("vsockwatch/ebpf: opening LSM ring buffer reader: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
+
+	// Joined before coll.Close (deferred earlier, so it runs later): the
+	// monitor reads dropsMap and must not outlive it.
+	dropCtx, stopDrops := context.WithCancel(ctx)
+	var dropWG sync.WaitGroup
+	defer func() {
+		stopDrops()
+		dropWG.Wait()
+	}()
+	dm := &dropMonitor{read: perCPUDropCounter(dropsMap), program: "lsm", shipper: g.Shipper}
+	dropWG.Go(func() { dm.run(dropCtx, g.DropPollInterval) })
 
 	pw := &lsmMapWriter{policy: policyMap, activeSlot: activeSlotMap, mode: modeMap}
 
