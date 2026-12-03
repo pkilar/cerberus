@@ -142,3 +142,98 @@ func TestCache_GroupsReportsHitMiss(t *testing.T) {
 		t.Fatalf("error call: hit=%v err=%v, want hit=false and sentinel error", hit, err)
 	}
 }
+
+// TestCache_LeaderCancelDoesNotFailWaiters pins the singleflight contract: the
+// shared fetch belongs to every caller waiting on it, so cancelling the request
+// that happened to start it must not fail the others. The leader itself returns
+// its own context error as soon as it is cancelled.
+func TestCache_LeaderCancelDoesNotFailWaiters(t *testing.T) {
+	t.Parallel()
+	c := newCache(time.Minute)
+	started := make(chan struct{})
+	gate := make(chan struct{})
+	var calls atomic.Int64
+	fetch := func(ctx context.Context) ([]string, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-gate:
+			return []string{"g1"}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	defer cancelLeader()
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, _, err := c.groups(leaderCtx, "alice", fetch)
+		leaderErr <- err
+	}()
+	<-started
+
+	const waiters = 5
+	type result struct {
+		groups []string
+		err    error
+	}
+	results := make(chan result, waiters)
+	for range waiters {
+		go func() {
+			g, _, err := c.groups(t.Context(), "alice", fetch)
+			results <- result{g, err}
+		}()
+	}
+	for c.Misses() < waiters+1 { // every waiter is past its cache lookup
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // and parked on the in-flight fetch
+
+	cancelLeader()
+	select {
+	case err := <-leaderErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("leader: got %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader did not return after its own cancellation")
+	}
+
+	close(gate)
+	for range waiters {
+		r := <-results
+		if r.err != nil {
+			t.Errorf("waiter: %v (a cancelled leader must not fail its waiters)", r.err)
+			continue
+		}
+		if !slices.Equal(r.groups, []string{"g1"}) {
+			t.Errorf("waiter groups = %v, want [g1]", r.groups)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("fetch called %d times, want 1", got)
+	}
+}
+
+// TestCache_CancelledCallerRunsNoFetch covers the request that arrives already
+// dead: it must not start a directory query nobody is waiting for.
+func TestCache_CancelledCallerRunsNoFetch(t *testing.T) {
+	t.Parallel()
+	c := newCache(time.Minute)
+	var calls atomic.Int64
+	fetch := func(context.Context) ([]string, error) {
+		calls.Add(1)
+		return []string{"g1"}, nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := c.groups(ctx, "alice", fetch)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, want context.Canceled", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("fetch ran %d times for a cancelled caller, want 0", got)
+	}
+}

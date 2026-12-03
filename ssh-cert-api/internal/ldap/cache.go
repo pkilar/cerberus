@@ -35,15 +35,25 @@ type cache struct {
 
 	sf singleflight.Group
 
+	// fetchTimeout bounds one shared fetch. The fetch runs detached from every
+	// caller's cancellation (see groups), so this is the only thing that ends
+	// it if the directory stalls.
+	fetchTimeout time.Duration
+
 	hits   atomic.Int64
 	misses atomic.Int64
 }
 
+// defaultFetchTimeout bounds a shared fetch when the owner of the cache has not
+// set a tighter one.
+const defaultFetchTimeout = 30 * time.Second
+
 func newCache(ttl time.Duration) *cache {
 	return &cache{
-		ttl:   ttl,
-		now:   time.Now,
-		items: map[string]cacheEntry{},
+		ttl:          ttl,
+		now:          time.Now,
+		items:        map[string]cacheEntry{},
+		fetchTimeout: defaultFetchTimeout,
 	}
 }
 
@@ -53,6 +63,13 @@ func newCache(ttl time.Duration) *cache {
 // THIS call was served from cache — derived from this call's own lookup, not
 // from a shared counter snapshot, so concurrent callers attribute their own
 // hit/miss correctly.
+//
+// The shared fetch belongs to every caller waiting on it, not to the one that
+// happened to start it, so it runs on a context that keeps the starter's values
+// but not its cancellation, bounded by fetchTimeout instead. Each caller, the
+// starter included, waits on its own context: a cancelled caller returns its
+// own ctx error and leaves the fetch to the others (and to the cache, which
+// still gets the result).
 func (c *cache) groups(ctx context.Context, key string, fetch fetchFunc) (groups []string, hit bool, err error) {
 	if v, ok := c.lookup(key); ok {
 		c.hits.Add(1)
@@ -60,14 +77,21 @@ func (c *cache) groups(ctx context.Context, key string, fetch fetchFunc) (groups
 	}
 	c.misses.Add(1)
 
-	v, err, _ := c.sf.Do(key, func() (any, error) {
+	// A caller that is already gone must not start a directory query.
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	ch := c.sf.DoChan(key, func() (any, error) {
 		// Double-check under singleflight: another goroutine may have
 		// repopulated this key between our lookup miss and the leader
 		// running, in which case we skip the network call.
 		if v, ok := c.lookup(key); ok {
 			return v, nil
 		}
-		fetched, ferr := fetch(ctx)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.fetchTimeout)
+		defer cancel()
+		fetched, ferr := fetch(fetchCtx)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -76,10 +100,16 @@ func (c *cache) groups(ctx context.Context, key string, fetch fetchFunc) (groups
 		c.mu.Unlock()
 		return fetched, nil
 	})
-	if err != nil {
-		return nil, false, err
+
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, false, res.Err
+		}
+		return res.Val.([]string), false, nil
 	}
-	return v.([]string), false, nil
 }
 
 func (c *cache) lookup(key string) ([]string, bool) {
