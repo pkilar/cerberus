@@ -12,11 +12,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -67,6 +70,31 @@ func renewable(c *ssh.Certificate) bool {
 	a, ok := c.Extensions["permit-session-renewal@cerberus"]
 	b, ok2 := c.Extensions["terminate-on-cert-expiry@cerberus"]
 	return ok && ok2 && a == "" && b == "" && c.CertType == ssh.UserCert && c.ValidBefore != ssh.CertTimeInfinity
+}
+
+// changedField names the first way renewed differs from original in identity or
+// policy, or returns "" if it does not. A legitimate renewal re-signs the same
+// policy, so key id, subject key, CA key, principals, critical options and
+// extensions must all match; only serial, nonce and validity may move. Principals
+// compare as sets: the API may order them differently between issuances.
+func changedField(original, renewed *ssh.Certificate) string {
+	switch {
+	case renewed.KeyId != original.KeyId:
+		return "key_id"
+	case !bytes.Equal(renewed.Key.Marshal(), original.Key.Marshal()):
+		return "public_key"
+	case !bytes.Equal(renewed.SignatureKey.Marshal(), original.SignatureKey.Marshal()):
+		return "ca_key"
+	case !renewable(renewed):
+		return "renewable"
+	case !slices.Equal(slices.Sorted(slices.Values(renewed.ValidPrincipals)), slices.Sorted(slices.Values(original.ValidPrincipals))):
+		return "principals"
+	case !maps.Equal(renewed.CriticalOptions, original.CriticalOptions):
+		return "critical_options"
+	case !maps.Equal(renewed.Extensions, original.Extensions):
+		return "extensions"
+	}
+	return ""
 }
 func matchingSigner(key string, public ssh.PublicKey) (ssh.Signer, io.Closer, error) {
 	// #nosec G304 -- The workstation user selects their private key via --key; remote requests cannot select files.
@@ -145,7 +173,9 @@ func (b *bridge) renew(ctx context.Context, r request) response {
 	if e != nil {
 		return response{Error: "invalid renewed certificate"}
 	}
-	if c.KeyId != b.original.KeyId || !bytes.Equal(c.Key.Marshal(), b.original.Key.Marshal()) || !bytes.Equal(c.SignatureKey.Marshal(), b.original.SignatureKey.Marshal()) || !renewable(c) {
+	if field := changedField(b.original, c); field != "" {
+		// The peer gets one generic error; the local user needs the reason.
+		slog.Warn("session.renew.policy_changed", "field", field, "key_id", b.original.KeyId, "serial", b.original.Serial)
 		return response{Error: "renewed certificate changed identity or policy"}
 	}
 	if c, ok := b.agentConnection.(net.Conn); ok {

@@ -442,6 +442,10 @@ Forwarded socket names alone do not authorize renewal.
 The renewal preserves the original requested principal or mode (for example
 `root-ro`) and original key identity. It cannot increase the running session's
 permissions. Failed authentication or a changed certificate identity leaves the
-existing deadline in effect. No credentials or private keys are sent remotely.
+existing deadline in effect. So does a renewed certificate whose principals,
+critical options (such as `source-address`) or extensions differ from the original,
+for example after a policy change: the bridge refuses it, tells the remote side only
+that the certificate changed, and logs the differing field on the workstation
+(`session.renew.policy_changed`). Connect again to pick up the new policy. No credentials or private keys are sent remotely.
 For a cssh script installed elsewhere, set `CSSH_SCRIPT_PATH` to its absolute path;
 bash and zsh also capture the path when sourcing this file.
