@@ -1,7 +1,9 @@
 package main
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/pkilar/cerberus/vsockwatch"
 )
@@ -145,6 +147,102 @@ func TestParseWebhookFormat(t *testing.T) {
 		}
 		if err == nil && got != tt.want {
 			t.Errorf("parseWebhookFormat(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestEnvConfig_Bool pins that a malformed boolean is surfaced as an error
+// naming the variable instead of silently becoming the default. The motivating
+// case: CERBERUS_VSOCK_WATCH_LSM_ENFORCE=ture used to log a Warn and run with
+// enforcement OFF, i.e. a typo in a security flag silently disabled it.
+func TestEnvConfig_Bool(t *testing.T) {
+	const key = "CERBERUS_VSOCK_WATCH_TEST_BOOL"
+	tests := []struct {
+		name    string
+		set     bool
+		value   string
+		def     bool
+		want    bool
+		wantErr bool
+	}{
+		{name: "unset uses default false", def: false, want: false},
+		{name: "unset uses default true", def: true, want: true},
+		{name: "true", set: true, value: "true", want: true},
+		{name: "false overrides default true", set: true, value: "false", def: true, want: false},
+		{name: "1", set: true, value: "1", want: true},
+		{name: "typo is an error", set: true, value: "ture", wantErr: true},
+		{name: "empty is an error", set: true, value: "", wantErr: true},
+		{name: "yes is an error", set: true, value: "yes", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.set {
+				t.Setenv(key, tt.value)
+			}
+			var cfg envConfig
+			got := cfg.Bool(key, tt.def)
+			err := cfg.Err()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Err() = nil for %q, want an error", tt.value)
+				}
+				if !strings.Contains(err.Error(), key) {
+					t.Errorf("error %q does not name the variable %s", err, key)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Err() = %v, want nil", err)
+			}
+			if got != tt.want {
+				t.Errorf("Bool() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEnvConfig_Duration(t *testing.T) {
+	const key = "CERBERUS_VSOCK_WATCH_TEST_DURATION"
+	t.Run("unset uses default", func(t *testing.T) {
+		var cfg envConfig
+		if got := cfg.Duration(key, 7*time.Second); got != 7*time.Second || cfg.Err() != nil {
+			t.Errorf("Duration() = %v, Err() = %v; want 7s, nil", got, cfg.Err())
+		}
+	})
+	t.Run("valid value", func(t *testing.T) {
+		t.Setenv(key, "250ms")
+		var cfg envConfig
+		if got := cfg.Duration(key, time.Second); got != 250*time.Millisecond || cfg.Err() != nil {
+			t.Errorf("Duration() = %v, Err() = %v; want 250ms, nil", got, cfg.Err())
+		}
+	})
+	t.Run("malformed is an error naming the variable", func(t *testing.T) {
+		t.Setenv(key, "5 seconds")
+		var cfg envConfig
+		cfg.Duration(key, time.Second)
+		err := cfg.Err()
+		if err == nil || !strings.Contains(err.Error(), key) {
+			t.Fatalf("Err() = %v, want an error naming %s", err, key)
+		}
+	})
+}
+
+// TestEnvConfig_ReportsEveryBadVariable pins that one pass reports all
+// malformed variables, so an operator fixes them in one edit rather than one
+// restart per typo.
+func TestEnvConfig_ReportsEveryBadVariable(t *testing.T) {
+	t.Setenv("CERBERUS_VSOCK_WATCH_TEST_A", "ture")
+	t.Setenv("CERBERUS_VSOCK_WATCH_TEST_B", "soon")
+	var cfg envConfig
+	cfg.Bool("CERBERUS_VSOCK_WATCH_TEST_A", false)
+	cfg.Duration("CERBERUS_VSOCK_WATCH_TEST_B", time.Second)
+	err := cfg.Err()
+	if err == nil {
+		t.Fatal("Err() = nil, want both variables reported")
+	}
+	for _, k := range []string{"CERBERUS_VSOCK_WATCH_TEST_A", "CERBERUS_VSOCK_WATCH_TEST_B"} {
+		if !strings.Contains(err.Error(), k) {
+			t.Errorf("error %q does not mention %s", err, k)
 		}
 	}
 }

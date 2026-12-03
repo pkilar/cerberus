@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -97,6 +98,7 @@ func main() {
 }
 
 func run() int {
+	var env envConfig
 	exePath := flag.String("exe-path", envDefault("CERBERUS_VSOCK_WATCH_EXE_PATH", "/usr/bin/ssh-cert-api"), "expected absolute path of the legitimate ssh-cert-api binary")
 	username := flag.String("username", envDefault("CERBERUS_VSOCK_WATCH_USERNAME", "cerberus"), "expected service account ssh-cert-api runs as")
 	unit := flag.String("unit", envDefault("CERBERUS_VSOCK_WATCH_UNIT", "cerberus-api.service"), "systemd unit whose cgroup ssh-cert-api runs under (best-effort check)")
@@ -104,21 +106,26 @@ func run() int {
 	webhookURL := flag.String("webhook-url", envDefault("CERBERUS_VSOCK_WATCH_WEBHOOK_URL", ""), "out-of-band alert webhook URL (independent of the log pipeline); Slack Incoming Webhook URLs (hooks.slack.com) are auto-detected and formatted correctly")
 	webhookFormat := flag.String("webhook-format", envDefault("CERBERUS_VSOCK_WATCH_WEBHOOK_FORMAT", ""), `webhook payload format: "" (auto-detect from URL, default), "slack" (force Slack's {"text": ...} shape — use for a Slack-compatible receiver whose URL isn't hooks.slack.com, e.g. Mattermost), or "generic" (force the raw Alert JSON)`)
 	heartbeatURL := flag.String("heartbeat-url", envDefault("CERBERUS_VSOCK_WATCH_HEARTBEAT_URL", ""), "external dead-man's-switch heartbeat endpoint")
-	heartbeatInterval := flag.Duration("heartbeat-interval", envDurationDefault("CERBERUS_VSOCK_WATCH_HEARTBEAT_INTERVAL", 60*time.Second), "how often to ping heartbeat-url")
-	tamperCheckInterval := flag.Duration("tamper-check-interval", envDurationDefault("CERBERUS_VSOCK_WATCH_TAMPER_CHECK_INTERVAL", 30*time.Second), "how often to verify the auditd rule is still installed")
-	disableEBPF := flag.Bool("disable-ebpf", envBoolDefault("CERBERUS_VSOCK_WATCH_DISABLE_EBPF", false), "run only the auditd detector (for hosts where the eBPF probe can't load — see docs/vsock-connect-detection.md §7)")
-	block := flag.Bool("block", envBoolDefault("CERBERUS_VSOCK_WATCH_BLOCK", false), "opt-in: best-effort SIGKILL the offending process on a confirmed Anomalous classification (NOT true prevention — see docs/vsock-connect-detection.md §4.5/§7; requires CAP_KILL)")
-	lsmMonitor := flag.Bool("lsm-monitor", envBoolDefault("CERBERUS_VSOCK_WATCH_LSM_MONITOR", false), "opt-in: load the preventive LSM gate (socket_connect hook) in log-only mode — never denies a connect() by itself; see docs/vsock-connect-detection.md §4.6")
-	lsmEnforce := flag.Bool("lsm-enforce", envBoolDefault("CERBERUS_VSOCK_WATCH_LSM_ENFORCE", false), "actually deny a cgroup-mismatched connect() via the LSM gate (NOT exe/uid-checked — narrower than --block; requires --lsm-monitor; run --lsm-monitor alone across a real cerberus-api.service restart first — see docs/vsock-connect-detection.md §4.6)")
+	heartbeatInterval := flag.Duration("heartbeat-interval", env.Duration("CERBERUS_VSOCK_WATCH_HEARTBEAT_INTERVAL", 60*time.Second), "how often to ping heartbeat-url")
+	tamperCheckInterval := flag.Duration("tamper-check-interval", env.Duration("CERBERUS_VSOCK_WATCH_TAMPER_CHECK_INTERVAL", 30*time.Second), "how often to verify the auditd rule is still installed")
+	disableEBPF := flag.Bool("disable-ebpf", env.Bool("CERBERUS_VSOCK_WATCH_DISABLE_EBPF", false), "run only the auditd detector (for hosts where the eBPF probe can't load — see docs/vsock-connect-detection.md §7)")
+	block := flag.Bool("block", env.Bool("CERBERUS_VSOCK_WATCH_BLOCK", false), "opt-in: best-effort SIGKILL the offending process on a confirmed Anomalous classification (NOT true prevention — see docs/vsock-connect-detection.md §4.5/§7; requires CAP_KILL)")
+	lsmMonitor := flag.Bool("lsm-monitor", env.Bool("CERBERUS_VSOCK_WATCH_LSM_MONITOR", false), "opt-in: load the preventive LSM gate (socket_connect hook) in log-only mode — never denies a connect() by itself; see docs/vsock-connect-detection.md §4.6")
+	lsmEnforce := flag.Bool("lsm-enforce", env.Bool("CERBERUS_VSOCK_WATCH_LSM_ENFORCE", false), "actually deny a cgroup-mismatched connect() via the LSM gate (NOT exe/uid-checked — narrower than --block; requires --lsm-monitor; run --lsm-monitor alone across a real cerberus-api.service restart first — see docs/vsock-connect-detection.md §4.6)")
 	lsmAPISlice := flag.String("api-slice", envDefault("CERBERUS_VSOCK_WATCH_API_SLICE", ""), "the dedicated systemd slice unit containing ONLY cerberus-api.service (e.g. \"cerberus-api.slice\") — required when --lsm-enforce is set; sharing this slice with any other service weakens the LSM gate's identity check, see docs/vsock-connect-detection.md §4.6. Defaults to <unit base name>.slice derived from --unit if not set")
 	lsmEnforceStateFile := flag.String("lsm-enforce-state-file", envDefault("CERBERUS_VSOCK_WATCH_LSM_ENFORCE_STATE_FILE", "/run/cerberus-vsock-watch/lsm-enforce"), `runtime toggle for the LSM gate's enforce mode: contents ("true"/"false") are polled every --lsm-poll-interval and override --lsm-enforce without a restart; missing/malformed content leaves the mode unchanged`)
-	lsmPollInterval := flag.Duration("lsm-poll-interval", envDurationDefault("CERBERUS_VSOCK_WATCH_LSM_POLL_INTERVAL", 250*time.Millisecond), "how often the LSM gate's --lsm-enforce-state-file runtime toggle is re-checked (the cgroup pin is resolved once at startup, not polled)")
+	lsmPollInterval := flag.Duration("lsm-poll-interval", env.Duration("CERBERUS_VSOCK_WATCH_LSM_POLL_INTERVAL", 250*time.Millisecond), "how often the LSM gate's --lsm-enforce-state-file runtime toggle is re-checked (the cgroup pin is resolved once at startup, not polled)")
 	showVersion := flag.Bool("V", false, "print version and exit")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println(version.Version)
 		return 0
+	}
+
+	if err := env.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
 	}
 
 	if err := validateLSMFlags(*lsmMonitor, *lsmEnforce); err != nil {
@@ -478,28 +485,49 @@ func envDefault(key, fallback string) string {
 	return fallback
 }
 
-func envDurationDefault(key string, fallback time.Duration) time.Duration {
-	v, ok := os.LookupEnv(key)
-	if !ok {
-		return fallback
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil {
-		slog.Warn("vsockwatch.env.invalid_duration", "key", key, "value", v, "error", err)
-		return fallback
-	}
-	return d
+// envConfig accumulates parse errors for the CERBERUS_VSOCK_WATCH_* variables
+// that feed non-string flag defaults. A malformed value is an error, never a
+// silent fall-back to the default: the old behavior (log a Warn, use the
+// default) meant a typo in a security flag -- CERBERUS_VSOCK_WATCH_LSM_ENFORCE=ture
+// -- ran the service with that control OFF while it reported itself healthy.
+// Errors are collected rather than returned one at a time because the helpers
+// are called inline while declaring flags; run() checks Err() once after
+// flag.Parse and exits 2 (usage/configuration error).
+type envConfig struct {
+	errs []error
 }
 
-func envBoolDefault(key string, fallback bool) bool {
+// Bool returns key's value parsed as a bool, or fallback if key is unset. An
+// unparsable value records an error naming key and returns fallback (which the
+// caller never gets to use: run() refuses to start when Err() is non-nil).
+func (c *envConfig) Bool(key string, fallback bool) bool {
 	v, ok := os.LookupEnv(key)
 	if !ok {
 		return fallback
 	}
 	b, err := strconv.ParseBool(v)
 	if err != nil {
-		slog.Warn("vsockwatch.env.invalid_bool", "key", key, "value", v, "error", err)
+		c.errs = append(c.errs, fmt.Errorf("vsockwatch: invalid %s=%q: want a boolean (true/false): %w", key, v, err))
 		return fallback
 	}
 	return b
+}
+
+// Duration is Bool's counterpart for time.ParseDuration values.
+func (c *envConfig) Duration(key string, fallback time.Duration) time.Duration {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		c.errs = append(c.errs, fmt.Errorf("vsockwatch: invalid %s=%q: want a duration such as 30s: %w", key, v, err))
+		return fallback
+	}
+	return d
+}
+
+// Err reports every malformed variable seen so far, or nil.
+func (c *envConfig) Err() error {
+	return errors.Join(c.errs...)
 }
