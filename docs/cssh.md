@@ -102,6 +102,12 @@ The cached token file holds the access token and (if issued) a long-lived
 refresh token — protect it like any credential. Delete it to force a fresh
 browser login: `rm ~/.cache/cerberus/oidc-token.json`.
 
+Bearer tokens, refresh tokens, device codes and the client secret are never
+passed to `curl` or `jq` as command-line arguments, where any local user could
+read them from `/proc/<pid>/cmdline` while the command runs. `cssh` hands them
+to `curl` as a config read from a pipe (`curl -K -`), and they are not written to
+temporary files.
+
 ---
 
 ## Usage
