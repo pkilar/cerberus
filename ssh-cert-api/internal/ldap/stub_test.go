@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -220,4 +221,23 @@ func splitBER(b []byte) (tag byte, val, rest []byte, ok bool) {
 	}
 	rest, _ = io.ReadAll(r)
 	return tag, val, rest, true
+}
+
+// logBuffer is a goroutine-safe sink for slog output; the stub's handler
+// goroutines and the client log concurrently with the test reading it.
+type logBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

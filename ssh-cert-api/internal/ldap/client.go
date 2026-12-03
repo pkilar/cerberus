@@ -189,9 +189,15 @@ func (c *client) fetchUserGroups(ctx context.Context, shortUID string) ([]string
 	)
 	// Enforce the cap client-side so a duplicate uid surfaces as 2 parsed
 	// entries (handled below) rather than a server-dependent size-limit error.
+	// With three or more matches it still surfaces as a size-limit error, from
+	// the server (result code 4) or from goldap itself, and is handled as the
+	// same ambiguous-user denial.
 	req.EnforceSizeLimit = true
 	res, err := c.searchWithReconnect(ctx, req)
 	if err != nil {
+		if isSizeLimitExceeded(err) {
+			return nil, c.ambiguousUser(shortUID, err)
+		}
 		slog.Warn("ldap.query.failure",
 			"backend", c.backend.Name,
 			"uid", shortUID,
@@ -207,7 +213,7 @@ func (c *client) fetchUserGroups(ctx context.Context, shortUID string) ([]string
 		// user_filter is supposed to be unique. Multiple matches is a
 		// directory misconfiguration we'd rather surface than silently
 		// pick one.
-		return nil, fmt.Errorf("user_filter matched more than one entry for uid %q; expected exactly one", shortUID)
+		return nil, c.ambiguousUser(shortUID, nil)
 	}
 	groups := res.Entries[0].GetAttributeValues(c.backend.GroupMembershipAttr)
 	// group_count stays for cheap at-a-glance triage; the full DN list is the
@@ -222,6 +228,18 @@ func (c *client) fetchUserGroups(ctx context.Context, shortUID string) ([]string
 		"group_count", len(groups),
 		"groups", groups)
 	return groups, nil
+}
+
+// ambiguousUser logs and builds the denial for a uid that matched more than one
+// directory entry. It is a problem with one user's directory data, not with the
+// connection, so nothing here touches the connection. cause is the size-limit
+// error that revealed it, or nil when two entries were parsed.
+func (c *client) ambiguousUser(shortUID string, cause error) error {
+	slog.Warn("ldap.query.ambiguous_user",
+		"backend", c.backend.Name,
+		"uid", shortUID,
+		"error", cause)
+	return fmt.Errorf("user_filter matched more than one entry for uid %q; expected exactly one", shortUID)
 }
 
 // HealthCheck probes the backend by dialing, binding (if needed), and
@@ -291,7 +309,7 @@ func (c *client) searchWithReconnect(ctx context.Context, req *goldap.SearchRequ
 	if err == nil {
 		return res, nil
 	}
-	if !isReconnectable(err) {
+	if !isReconnectable(err) && !c.conn.IsClosing() {
 		c.recordQueryError("search")
 		return nil, err
 	}
@@ -530,13 +548,28 @@ func (c *client) recordQueryError(kind string) {
 
 // isReconnectable returns true for errors that indicate the underlying TCP
 // connection is dead and a retry against a fresh conn might succeed. goldap
-// wraps every transport-level failure (dial error, closed connection, closed
-// response channel, send failure) with result code ErrorNetwork, so that
-// single coded check covers all reconnectable cases; auth failures,
-// search-syntax errors, and server-side denials carry other result codes and
-// are correctly treated as permanent.
+// reports most transport-level failures (dial error, closed connection, closed
+// response channel, send failure, socket timeout) with result code
+// ErrorNetwork, so that coded check covers them; auth failures, search-syntax
+// errors, and server-side denials carry other result codes and are correctly
+// treated as permanent. A server hanging up mid-request is reported without a
+// code, so searchWithReconnect also asks the connection itself (IsClosing).
+//
+// ErrSizeLimitExceeded is the exception to the ErrorNetwork rule: goldap raises
+// it itself, on a perfectly healthy connection, when a search returns more
+// entries than the limit the caller asked to enforce. Redialling for it would
+// cost every request for that uid a reconnect.
 func isReconnectable(err error) bool {
-	return goldap.IsErrorWithCode(err, goldap.ErrorNetwork)
+	return goldap.IsErrorWithCode(err, goldap.ErrorNetwork) && !errors.Is(err, goldap.ErrSizeLimitExceeded)
+}
+
+// isSizeLimitExceeded reports whether err says a search matched more entries
+// than the size limit allows: goldap's own client-side check, or the server's
+// LDAPResultSizeLimitExceeded. For a uid lookup that means the uid is not
+// unique in the directory.
+func isSizeLimitExceeded(err error) bool {
+	return errors.Is(err, goldap.ErrSizeLimitExceeded) ||
+		goldap.IsErrorWithCode(err, goldap.LDAPResultSizeLimitExceeded)
 }
 
 // buildTLSConfig returns the base *tls.Config used for ldaps and starttls
