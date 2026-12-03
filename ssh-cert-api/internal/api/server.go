@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -165,6 +166,29 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// The username is interpolated into the user@REALM principal that keys
+		// Casbin lookups, the cert KeyID and the self-principal uid, and it is the
+		// string compared against members:. Kerberos and OIDC identities alike
+		// must satisfy the predicate config applies to those entries; otherwise a
+		// padded or comma-bearing claim value is a different identity from the one
+		// an operator wrote down. Refused here, before any handler or limiter.
+		if err := config.ValidatePrincipalName(user.Username); err != nil {
+			slog.Warn("auth.username.invalid",
+				"remote_addr", r.RemoteAddr,
+				"method", user.Method,
+				"username", strconv.Quote(truncateForLog(user.Username, maxLoggedUsernameBytes)),
+				"username_len", len(user.Username),
+				"reason", principalNameReason(err))
+			w.Header().Set("WWW-Authenticate", "Negotiate")
+			if s.config != nil && s.config.OAuth.Enabled {
+				w.Header().Add("WWW-Authenticate", "Bearer")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "Authentication required"})
+			return
+		}
+
 		ctx := context.WithValue(r.Context(), userContextKey, user)
 		if user.Method == "oidc" {
 			// Mark OIDC-authenticated requests and hand the authorizer the
@@ -177,6 +201,25 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// maxLoggedUsernameBytes bounds how much of a rejected username reaches the log.
+// The value is attacker-influenced (an OIDC claim), so it is cut before quoting.
+const maxLoggedUsernameBytes = 64
+
+// truncateForLog returns at most n bytes of s. The cut may land inside a UTF-8
+// sequence; the caller quotes the result with %q, which escapes stray bytes.
+func truncateForLog(s string, n int) string {
+	return s[:min(len(s), n)]
+}
+
+// principalNameReason extracts the value-free defect description from a
+// ValidatePrincipalName error, for logging an attacker-supplied name.
+func principalNameReason(err error) string {
+	if pe, ok := errors.AsType[*config.PrincipalNameError](err); ok {
+		return pe.Reason
+	}
+	return "invalid"
 }
 
 func (s *Server) setupRoutes() {
@@ -279,7 +322,7 @@ func (s *Server) handleSignRequest(w http.ResponseWriter, r *http.Request) {
 		// denylist). Re-check the structural invariants — exactly one
 		// principal, non-empty, not "*" — as defense in depth.
 		grantedPrincipals = result.GrantedPrincipals
-		if len(grantedPrincipals) != 1 || grantedPrincipals[0] == "" || strings.TrimSpace(grantedPrincipals[0]) == "*" {
+		if len(grantedPrincipals) != 1 || grantedPrincipals[0] == "" || grantedPrincipals[0] == "*" {
 			outcome = outcomeInvalidBody
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -393,7 +436,7 @@ func (s *Server) handleSignRequest(w http.ResponseWriter, r *http.Request) {
 				_ = json.NewEncoder(w).Encode(messages.SigningResponse{Error: "Empty principal"})
 				return
 			}
-			if strings.TrimSpace(p) == "*" {
+			if p == "*" {
 				outcome = outcomeInvalidBody
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
@@ -407,11 +450,22 @@ func (s *Server) handleSignRequest(w http.ResponseWriter, r *http.Request) {
 			// "$self". No privilege is gained — such a group grants any name —
 			// yet issuing a reserved token as an identity is exactly the
 			// confusion the token exists to avoid.
-			if strings.HasPrefix(strings.TrimSpace(p), "$") {
+			if strings.HasPrefix(p, "$") {
 				outcome = outcomeInvalidBody
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(messages.SigningResponse{Error: "Reserved principal not allowed"})
+				return
+			}
+			// Every other name must satisfy the same predicate config applies to
+			// allowed_principals. The comparisons above are exact, not trimmed: a
+			// padded " *" or " $self" is not the token and is refused here as a
+			// bad name. The response never echoes the value back.
+			if err := config.ValidatePrincipalName(p); err != nil {
+				outcome = outcomeInvalidBody
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(messages.SigningResponse{Error: "Invalid principal name"})
 				return
 			}
 		}

@@ -117,9 +117,25 @@ func (ca *CasbinAuthorizer) loadPolicies(cfg *config.Config) error {
 
 		// Policy is keyed on the requested name; mapping targets are resolved
 		// later in Authorize and are deliberately NOT policy objects.
+		//
+		// AddPolicy reports (false, nil) when it did not add the rule. For an
+		// exact repeat of a requested name that is expected — Validate tolerates
+		// duplicate entries — but Casbin also keys a rule by joining its fields
+		// with ",", so names containing one can collide with a different rule and
+		// be dropped, which would turn a granted principal into a silent deny.
+		// Only the former is allowed through.
+		seen := make(map[string]struct{}, len(rules.AllowedPrincipals))
 		for _, principal := range rules.AllowedPrincipals.Requestable() {
-			if _, err := ca.enforcer.AddPolicy(groupName, principal, "sign"); err != nil {
-				return fmt.Errorf("failed to add policy for group %s, principal %s: %w", groupName, principal, err)
+			if _, dup := seen[principal]; dup {
+				continue
+			}
+			seen[principal] = struct{}{}
+			added, err := ca.enforcer.AddPolicy(groupName, principal, "sign")
+			if err != nil {
+				return fmt.Errorf("failed to add policy for group %q, principal %q: %w", groupName, principal, err)
+			}
+			if !added {
+				return fmt.Errorf("policy for group %q, principal %q was not added (it collides with another rule)", groupName, principal)
 			}
 		}
 

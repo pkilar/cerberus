@@ -1550,3 +1550,182 @@ func TestHandleSignRequest_NoLoginAsIssuedExtensionByDefault(t *testing.T) {
 		t.Errorf("a group without login_as_issued must not carry %s", config.LoginAsIssuedExtension)
 	}
 }
+
+// signWithPrincipals posts a /sign body with the given requested principals
+// through the full router and returns the recorder.
+func signWithPrincipals(t *testing.T, s *Server, principals ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"ssh_key": "k", "principals": principals})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(string(body)))
+	r.Header.Set("Authorization", "Negotiate x")
+	w := httptest.NewRecorder()
+	s.Router().ServeHTTP(w, r)
+	return w
+}
+
+// A "*" group authorizes any requested name, so these reach the certificate
+// unless the handler refuses them first. Every case is a valid request with one
+// defective principal, and the signer must never be called.
+func TestHandleSignRequest_BadPrincipalNameRejected(t *testing.T) {
+	rules := &config.CertificateRules{Validity: "1h", AllowedPrincipals: config.PlainPrincipals("*")}
+	for _, tc := range []struct{ name, principal string }{
+		{"leading space", " root"},
+		{"trailing space", "root "},
+		{"interior space", "ro ot"},
+		{"tab", "ro\tot"},
+		{"newline", "root\n"},
+		{"NUL", "ro\x00ot"},
+		{"DEL", "ro\x7fot"},
+		{"comma", "root,admin"},
+		{"hash", "root#x"},
+		{"replacement character", "ro\ufffdot"},
+		{"padded wildcard", " *"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authN := &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "alice", Realm: "EXAMPLE.COM"}}
+			authZ := &fakeAuthorizer{result: &authz.AuthorizationResult{Allowed: true, GroupName: "superadmins", CertificateRules: rules}}
+			signer := &fakeSigner{signed: "ok"}
+			s := newServerForTest(t, authN, authZ, signer)
+
+			w := signWithPrincipals(t, s, "deploy", tc.principal)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "Invalid principal") {
+				t.Errorf("body %q does not name the defect", w.Body.String())
+			}
+			if signer.got != nil {
+				t.Error("a defective principal must be refused before reaching the signer")
+			}
+		})
+	}
+}
+
+// encoding/json replaces invalid UTF-8 with U+FFFD while decoding, so malformed
+// bytes on the wire arrive as a replacement character. The test sends the raw
+// bytes rather than going through json.Marshal, which would already have
+// replaced them on the client side and tested nothing.
+func TestHandleSignRequest_MalformedUTF8PrincipalRejected(t *testing.T) {
+	rules := &config.CertificateRules{Validity: "1h", AllowedPrincipals: config.PlainPrincipals("*")}
+	authN := &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "alice", Realm: "EXAMPLE.COM"}}
+	authZ := &fakeAuthorizer{result: &authz.AuthorizationResult{Allowed: true, GroupName: "superadmins", CertificateRules: rules}}
+	signer := &fakeSigner{signed: "ok"}
+	s := newServerForTest(t, authN, authZ, signer)
+
+	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader("{\"ssh_key\":\"k\",\"principals\":[\"ro\xffot\"]}"))
+	r.Header.Set("Authorization", "Negotiate x")
+	w := httptest.NewRecorder()
+	s.Router().ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Invalid principal") {
+		t.Fatalf("status = %d, body=%s; want 400 Invalid principal", w.Code, w.Body.String())
+	}
+	if signer.got != nil {
+		t.Error("malformed principal reached the signer")
+	}
+}
+
+func TestHandleSignRequest_ValidPrincipalNamesStillSign(t *testing.T) {
+	rules := &config.CertificateRules{Validity: "1h", AllowedPrincipals: config.PlainPrincipals("*")}
+	for _, name := range []string{"root", "host/foo", "jürgen", "svc.deploy-1_x", "名前"} {
+		t.Run(name, func(t *testing.T) {
+			authN := &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "alice", Realm: "EXAMPLE.COM"}}
+			authZ := &fakeAuthorizer{result: &authz.AuthorizationResult{Allowed: true, GroupName: "superadmins", CertificateRules: rules}}
+			signer := &fakeSigner{signed: "ok"}
+			s := newServerForTest(t, authN, authZ, signer)
+
+			w := signWithPrincipals(t, s, name)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+			}
+			if signer.got == nil || !slices.Equal(signer.got.Principals, []string{name}) {
+				t.Fatalf("enclave principals = %v, want [%s]", signer.got, name)
+			}
+		})
+	}
+}
+
+// The authenticated username is interpolated into the principal string that
+// feeds Casbin lookups, the cert KeyID and the self-principal uid. Kerberos and
+// OIDC identities alike must pass the same predicate, and a refusal happens in
+// the auth middleware, before any handler (or the rate limiter) sees the user.
+func TestAuthMiddleware_BadUsernameRejected(t *testing.T) {
+	rules := &config.CertificateRules{Validity: "1h", AllowedPrincipals: config.PlainPrincipals("root")}
+	for _, method := range []string{"kerberos", "oidc"} {
+		for _, tc := range []struct{ name, username string }{
+			{"empty", ""},
+			{"leading space", " alice"},
+			{"interior space", "al ice"},
+			{"comma", "alice,bob"},
+			{"hash", "alice#"},
+			{"newline", "alice\n"},
+			{"NUL", "al\x00ice"},
+			{"invalid utf-8", "al\xffice"},
+		} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				authN := &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: tc.username, Realm: "EXAMPLE.COM", Method: method}}
+				authZ := &fakeAuthorizer{result: &authz.AuthorizationResult{Allowed: true, GroupName: "ops", CertificateRules: rules}}
+				signer := &fakeSigner{signed: "ok"}
+				s := newServerForTest(t, authN, authZ, signer)
+
+				var logs strings.Builder
+				prev := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+				t.Cleanup(func() { slog.SetDefault(prev) })
+
+				w := signWithPrincipals(t, s, "root")
+				if w.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401; body=%s", w.Code, w.Body.String())
+				}
+				if signer.got != nil {
+					t.Error("an invalid username must never reach the signer")
+				}
+				if !strings.Contains(logs.String(), "auth.username.invalid") {
+					t.Errorf("missing auth.username.invalid event in logs: %s", logs.String())
+				}
+			})
+		}
+	}
+}
+
+func TestAuthMiddleware_UsernameLogIsQuotedAndTruncated(t *testing.T) {
+	authN := &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "evil\nlevel=ERROR " + strings.Repeat("x", 500), Realm: "EXAMPLE.COM"}}
+	authZ := &fakeAuthorizer{result: &authz.AuthorizationResult{Allowed: true, CertificateRules: &config.CertificateRules{}}}
+	s := newServerForTest(t, authN, authZ, &fakeSigner{signed: "ok"})
+
+	var logs strings.Builder
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	w := signWithPrincipals(t, s, "root")
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", w.Code)
+	}
+	out := logs.String()
+	if strings.Contains(out, "evil\nlevel") {
+		t.Errorf("raw newline from the username reached the log: %q", out)
+	}
+	if strings.Count(out, "x") > 200 {
+		t.Errorf("username not truncated in the log (%d bytes)", len(out))
+	}
+}
+
+func TestAuthMiddleware_ValidUsernamesAccepted(t *testing.T) {
+	rules := &config.CertificateRules{Validity: "1h", AllowedPrincipals: config.PlainPrincipals("root")}
+	for _, username := range []string{"alice", "host/build.example.com", "jürgen", "svc_deploy-1", "a.b"} {
+		for _, method := range []string{"kerberos", "oidc"} {
+			t.Run(method+"/"+username, func(t *testing.T) {
+				authN := &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: username, Realm: "EXAMPLE.COM", Method: method}}
+				authZ := &fakeAuthorizer{result: &authz.AuthorizationResult{Allowed: true, GroupName: "ops", CertificateRules: rules}}
+				signer := &fakeSigner{signed: "ok"}
+				s := newServerForTest(t, authN, authZ, signer)
+				if w := signWithPrincipals(t, s, "root"); w.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+				}
+			})
+		}
+	}
+}
