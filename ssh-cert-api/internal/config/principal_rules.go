@@ -212,25 +212,36 @@ func (rs PrincipalRules) Resolve(requested, selfUID string) (string, bool) {
 func (rs PrincipalRules) validate(group string) error {
 	seen := make(map[string]string, len(rs)) // requested -> issued
 	for i, r := range rs {
+		// TrimSpace appears only in the two emptiness checks, where it picks the
+		// friendlier "empty" message for a blank value. It never feeds a
+		// comparison: "*" and "$self" below are matched exactly, because the
+		// runtime matches them exactly, and a padded variant is refused by
+		// ValidatePrincipalName instead of being trimmed into the real token.
 		if strings.TrimSpace(r.Requested) == "" {
 			return fmt.Errorf("group '%s': allowed_principals[%d] has an empty principal", group, i)
 		}
 		if strings.TrimSpace(r.Issued) == "" {
 			return fmt.Errorf("group '%s': allowed_principals[%d]: mapping for '%s' has an empty target", group, i, r.Requested)
 		}
-		if strings.HasPrefix(strings.TrimSpace(r.Requested), "$") {
+		if strings.HasPrefix(r.Requested, "$") {
 			return fmt.Errorf("group '%s': allowed_principals[%d]: %q is reserved and cannot be requested (it is only valid as a mapping target)",
 				group, i, r.Requested)
 		}
-		if t := strings.TrimSpace(r.Issued); strings.HasPrefix(t, "$") && t != SelfTarget {
+		if strings.HasPrefix(r.Issued, "$") && r.Issued != SelfTarget {
 			return fmt.Errorf("group '%s': allowed_principals[%d]: unknown reserved target %q for '%s' (only %q is defined)",
 				group, i, r.Issued, r.Requested, SelfTarget)
 		}
-		if r.Mapped() && strings.TrimSpace(r.Requested) == "*" {
+		if r.Mapped() && r.Requested == "*" {
 			return fmt.Errorf("group '%s': allowed_principals[%d]: the wildcard '*' cannot be mapped", group, i)
 		}
-		if r.Mapped() && strings.TrimSpace(r.Issued) == "*" {
+		if r.Mapped() && r.Issued == "*" {
 			return fmt.Errorf("group '%s': allowed_principals[%d]: '%s' cannot be mapped to the wildcard '*'", group, i, r.Requested)
+		}
+		if err := ValidatePrincipalName(r.Requested); err != nil {
+			return fmt.Errorf("group '%s': allowed_principals[%d]: %w", group, i, err)
+		}
+		if err := ValidatePrincipalName(r.Issued); err != nil {
+			return fmt.Errorf("group '%s': allowed_principals[%d]: target of '%s': %w", group, i, r.Requested, err)
 		}
 		if prev, dup := seen[r.Requested]; dup && prev != r.Issued {
 			return fmt.Errorf("group '%s': principal '%s' is listed twice with different targets ('%s' and '%s')",

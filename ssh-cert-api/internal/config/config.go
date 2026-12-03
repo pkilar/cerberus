@@ -546,6 +546,19 @@ func (c *Config) Validate() error {
 	}
 
 	for name, group := range c.Groups {
+		// Group names become Casbin policy subjects and appear in logs; members
+		// are compared byte-for-byte with the authenticated username. Neither is
+		// trimmed anywhere, so a padded value is a different string that silently
+		// never matches (or, for a comma, collides with another policy line).
+		if err := ValidatePrincipalName(name); err != nil {
+			return fmt.Errorf("group name %q: %w", name, err)
+		}
+		for i, m := range group.Members {
+			if err := ValidatePrincipalName(m); err != nil {
+				return fmt.Errorf("group '%s': members[%d]: %w", name, i, err)
+			}
+		}
+
 		hasStatic := len(group.Members) > 0
 		hasLDAP := len(group.LDAPGroups) > 0
 		hasOIDC := len(group.OIDCGroups) > 0
@@ -980,6 +993,11 @@ func (c *Config) validateSelfPrincipal() error {
 	for i, d := range sp.Deny {
 		if strings.TrimSpace(d) == "" {
 			return fmt.Errorf("self_principal.deny[%d] must not be empty or whitespace", i)
+		}
+		// The deny set is matched by exact string against the caller's uid, so a
+		// padded or comma-bearing entry would never match and would fail OPEN.
+		if err := ValidatePrincipalName(d); err != nil {
+			return fmt.Errorf("self_principal.deny[%d]: %w", i, err)
 		}
 	}
 	rules := sp.CertificateRules
