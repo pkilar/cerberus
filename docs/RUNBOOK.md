@@ -804,8 +804,12 @@ GET /policy
 - **Authentication required** — the same Kerberos/SPNEGO or OIDC bearer as `/sign`. **Not** subject to the per-principal
   sign rate limiter, and it never touches the enclave.
 - Returns HTTP 200 with `{"policy_fingerprint": "<64 hex chars>"}`: a SHA-256 over the authorization policy the running
-  process loaded (`groups`, `strip_realms`, `self_principal`). Keytab, TLS, LDAP and OAuth settings are excluded, so the
-  value carries nothing secret-derived and does not change on unrelated edits. The same value is returned on every
+  process loaded: `groups`, `strip_realms`, `self_principal`, and the settings that decide which groups an identity
+  resolves to. With `oauth.enabled`, that is `oauth.realm`, `username_claim` and `groups_claim`. For each `ldap:` backend,
+  it is `name`, `realms`, `user_base_dn`, `user_filter` and `group_membership_attr`. Keytab, TLS, listen address, LDAP
+  `url`/`srv`/`tls_mode`/`bind`/`tls`/timeouts/cache TTLs and the OAuth issuer, audiences, algorithms, leeway and HTTP
+  timeout are excluded, so the value carries nothing secret-derived and does not change on unrelated edits. A config
+  with neither `oauth:` nor `ldap:` hashes exactly as it did before these fields were covered. The same value is returned on every
   successful `/sign` response and logged at startup as `startup.policy_fingerprint`.
 - Purpose: `cssh` records the fingerprint beside each cached certificate and, before reusing one, compares it with this
   endpoint's value. Any authorization-policy change (which requires a restart) therefore makes every honest client
