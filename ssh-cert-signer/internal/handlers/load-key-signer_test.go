@@ -175,14 +175,40 @@ func TestParseCASigner_PinMismatch(t *testing.T) {
 }
 
 func TestParseCASigner_Unpinned(t *testing.T) {
-	// Unset pin warns and proceeds (the pin is opt-in).
+	// Unset pin warns and proceeds (the pin is opt-in). t.Setenv first so the
+	// test restores the caller's value; then actually unset it.
 	t.Setenv("CA_PUBLIC_KEY_PATH", "")
+	if err := os.Unsetenv("CA_PUBLIC_KEY_PATH"); err != nil {
+		t.Fatalf("unsetenv: %v", err)
+	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("genkey: %v", err)
 	}
 	if _, err := parseCASigner(t.Context(), pemEncodeRSA(t, key)); err != nil {
 		t.Fatalf("unpinned should warn and proceed, got: %v", err)
+	}
+}
+
+// TestParseCASigner_PinSetButEmptyRefuses guards the difference between an
+// unset pin (opt-out: warn and proceed) and one that is set but blank. A blank
+// value is a broken configuration, such as an ENV line whose path variable
+// expanded to nothing; treating it as "unset" would silently drop the
+// integrity check the image was built to enforce.
+func TestParseCASigner_PinSetButEmptyRefuses(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("genkey: %v", err)
+	}
+	for _, value := range []string{"", "   ", "\t"} {
+		t.Setenv("CA_PUBLIC_KEY_PATH", value)
+		_, err := parseCASigner(t.Context(), pemEncodeRSA(t, key))
+		if err == nil {
+			t.Fatalf("CA_PUBLIC_KEY_PATH=%q: loaded an unverified CA key, want a refusal", value)
+		}
+		if !strings.Contains(err.Error(), "CA_PUBLIC_KEY_PATH is set but empty") {
+			t.Errorf("CA_PUBLIC_KEY_PATH=%q: got %v, want the set-but-empty refusal", value, err)
+		}
 	}
 }
 
