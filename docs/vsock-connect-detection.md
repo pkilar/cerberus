@@ -258,6 +258,15 @@ Stated plainly, in the same spirit as the existing `KMS-1` writeup: a genuine ro
   fixed interval, and the *external* monitoring system (not the host) alerts on the ping's absence. This is
   strictly more robust than relying on a compromised host to self-report its own death.
 
+The loss of any ONE configured detector is reported on its own: when the auditd or eBPF detector returns or
+panics while the process is still meant to be running (including an eBPF program that fails to attach at
+startup), a `detector_tampering` alert naming that detector ships immediately, and the heartbeat is withheld
+for as long as any configured detector is down (it is a health signal, not a bare liveness ping, so the
+external monitor goes red). A detector disabled by configuration (`--disable-ebpf`) is not "configured" and
+does not suppress the heartbeat. Only "every detector down" additionally exits the process for the supervisor
+to restart. Limit: this keys on the detector goroutine ending. A BPF link detached out from under a still
+running process does not by itself end the goroutine, so it is not detected by this mechanism.
+
 An opportunistic or semi-automated attacker (a compromised dependency, an SSRF-to-RCE chain) is far less likely
 to know to disable a bespoke, non-obvious watcher than to just run their exploit — so this meaningfully raises
 the bar even though it cannot stop a fully-informed, patient human attacker.

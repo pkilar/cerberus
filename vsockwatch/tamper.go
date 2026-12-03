@@ -112,6 +112,11 @@ type Heartbeat struct {
 	URL      string
 	Client   httpDoer
 	Interval time.Duration
+	// Healthy, if set, gates every ping: while it returns false the tick is
+	// skipped, so the external dead-man's-switch goes red whenever a
+	// configured detector is down rather than a bare "process is alive" ping
+	// masking a blinded watcher. Nil means always ping (liveness only).
+	Healthy func() bool
 }
 
 type httpDoer interface {
@@ -133,11 +138,25 @@ func (h *Heartbeat) Run(ctx context.Context, onError func(error)) error {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	suppressed := false
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+			if h.Healthy != nil && !h.Healthy() {
+				// Log on the transition only, not every tick.
+				if !suppressed {
+					slog.Warn("vsockwatch.heartbeat.suppressed",
+						"reason", "a configured detector is not running; withholding the heartbeat so the external monitor alerts")
+					suppressed = true
+				}
+				continue
+			}
+			if suppressed {
+				slog.Info("vsockwatch.heartbeat.resumed")
+				suppressed = false
+			}
 			if err := client.Do(ctx, h.URL); err != nil && onError != nil {
 				onError(err)
 			}

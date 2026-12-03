@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -244,5 +246,96 @@ func TestEnvConfig_ReportsEveryBadVariable(t *testing.T) {
 		if !strings.Contains(err.Error(), k) {
 			t.Errorf("error %q does not mention %s", err, k)
 		}
+	}
+}
+
+func TestDetectorHealth_AllHealthy(t *testing.T) {
+	t.Run("both used", func(t *testing.T) {
+		h := &detectorHealth{ebpfUsed: true}
+		if !h.allHealthy() {
+			t.Fatal("allHealthy() = false with nothing stopped")
+		}
+		h.markEBPFDown()
+		if h.allHealthy() {
+			t.Fatal("allHealthy() = true after the eBPF detector stopped")
+		}
+	})
+	t.Run("auditd down alone", func(t *testing.T) {
+		h := &detectorHealth{ebpfUsed: true}
+		h.markAuditdDown()
+		if h.allHealthy() {
+			t.Fatal("allHealthy() = true after the auditd detector stopped")
+		}
+	})
+	t.Run("eBPF disabled by config is not a lost detector", func(t *testing.T) {
+		h := &detectorHealth{ebpfUsed: false}
+		if !h.allHealthy() {
+			t.Fatal("allHealthy() = false although the only configured detector (auditd) is up")
+		}
+		h.markEBPFDown() // can never happen for a disabled detector; must still not matter
+		if !h.allHealthy() {
+			t.Fatal("a disabled eBPF detector must not count against health")
+		}
+		h.markAuditdDown()
+		if h.allHealthy() {
+			t.Fatal("allHealthy() = true after auditd stopped")
+		}
+	})
+}
+
+type recordingShipper struct {
+	mu     sync.Mutex
+	alerts []vsockwatch.Alert
+}
+
+func (r *recordingShipper) Ship(_ context.Context, a vsockwatch.Alert) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.alerts = append(r.alerts, a)
+	return nil
+}
+
+func (r *recordingShipper) snapshot() []vsockwatch.Alert {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]vsockwatch.Alert(nil), r.alerts...)
+}
+
+// TestReportDetectorStopped_AlertsOnSingleDetector pins that losing ONE
+// detector ships a tamper alert on its own. Previously only "both detectors
+// down" alerted, so an attacker (or a crash) that took out one detector left
+// nothing but a log line.
+func TestReportDetectorStopped_AlertsOnSingleDetector(t *testing.T) {
+	for _, src := range []vsockwatch.Source{vsockwatch.SourceAuditd, vsockwatch.SourceEBPF} {
+		t.Run(string(src), func(t *testing.T) {
+			rs := &recordingShipper{}
+			reportDetectorStopped(context.Background(), rs, src, "boom")
+
+			got := rs.snapshot()
+			if len(got) != 1 {
+				t.Fatalf("shipped %d alerts, want exactly 1", len(got))
+			}
+			if got[0].Kind != vsockwatch.KindDetectorTamper {
+				t.Errorf("Kind = %q, want %q", got[0].Kind, vsockwatch.KindDetectorTamper)
+			}
+			if got[0].Detector != src {
+				t.Errorf("Detector = %q, want %q", got[0].Detector, src)
+			}
+			if !strings.Contains(got[0].Reason, "boom") {
+				t.Errorf("Reason = %q, want it to carry the stop reason", got[0].Reason)
+			}
+		})
+	}
+}
+
+// TestReportDetectorStopped_SilentDuringShutdown: a detector returning because
+// the process is being stopped on purpose is not tampering.
+func TestReportDetectorStopped_SilentDuringShutdown(t *testing.T) {
+	rs := &recordingShipper{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reportDetectorStopped(ctx, rs, vsockwatch.SourceEBPF, "context canceled")
+	if n := len(rs.snapshot()); n != 0 {
+		t.Fatalf("shipped %d alerts during shutdown, want 0", n)
 	}
 }

@@ -78,6 +78,35 @@ func (h *detectorHealth) markEBPFDown() {
 	h.mu.Unlock()
 }
 
+// allHealthy reports whether every CONFIGURED detector is still running. A
+// detector disabled by config (--disable-ebpf) is never counted, so it cannot
+// turn the heartbeat red. Contrast allDown, which only fires once nothing is
+// left: the heartbeat must go red on the loss of ANY one detector.
+func (h *detectorHealth) allHealthy() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.auditd {
+		return false
+	}
+	return !h.ebpfUsed || !h.ebpf
+}
+
+// reportDetectorStopped ships a detector-tampering alert for ONE detector that
+// stopped while the process is still meant to be running. Before this, only
+// "every detector is down" alerted; losing a single detector (a crash, a
+// failed attach, or an attacker killing it) left a log line and a green
+// heartbeat. A stop caused by process shutdown (ctx already canceled) is not
+// tampering and is not reported.
+func reportDetectorStopped(ctx context.Context, shipper vsockwatch.Shipper, src vsockwatch.Source, reason string) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := shipper.Ship(ctx, vsockwatch.NewTamperAlert(src,
+		fmt.Sprintf("%s detector stopped unexpectedly (%s); vsock-connect detection is degraded", src, reason))); err != nil {
+		slog.Error("vsockwatch.ship.failed", "detector", src, "error", err)
+	}
+}
+
 func (h *detectorHealth) allDown() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -312,12 +341,18 @@ func run() int {
 	producersWG.Go(func() {
 		defer recoverDetector("auditd", func() {
 			health.markAuditdDown()
+			reportDetectorStopped(ctx, asyncShipper, vsockwatch.SourceAuditd, "panic")
 			fatalShutdown()
 		})
-		if err := auditWatcher.Run(ctx, onReady); err != nil && ctx.Err() == nil {
-			slog.Error("vsockwatch.auditd.stopped", "error", err)
+		reason := "returned without error"
+		if err := auditWatcher.Run(ctx, onReady); err != nil {
+			reason = err.Error()
+			if ctx.Err() == nil {
+				slog.Error("vsockwatch.auditd.stopped", "error", err)
+			}
 		}
 		health.markAuditdDown()
+		reportDetectorStopped(ctx, asyncShipper, vsockwatch.SourceAuditd, reason)
 		fatalShutdown()
 	})
 
@@ -331,13 +366,19 @@ func run() int {
 		producersWG.Go(func() {
 			defer recoverDetector("ebpf", func() {
 				health.markEBPFDown()
+				reportDetectorStopped(ctx, asyncShipper, vsockwatch.SourceEBPF, "panic")
 				fatalShutdown()
 			})
-			if err := ebpfWatcher.Run(ctx, onReady); err != nil && ctx.Err() == nil {
-				slog.Error("vsockwatch.ebpf.stopped", "error", err,
-					"hint", "the auditd detector is still running; see docs/vsock-connect-detection.md §7")
+			reason := "returned without error"
+			if err := ebpfWatcher.Run(ctx, onReady); err != nil {
+				reason = err.Error()
+				if ctx.Err() == nil {
+					slog.Error("vsockwatch.ebpf.stopped", "error", err,
+						"hint", "the auditd detector is still running; see docs/vsock-connect-detection.md §7")
+				}
 			}
 			health.markEBPFDown()
+			reportDetectorStopped(ctx, asyncShipper, vsockwatch.SourceEBPF, reason)
 			fatalShutdown()
 		})
 	}
@@ -398,7 +439,10 @@ func run() int {
 	})
 
 	if *heartbeatURL != "" {
-		hb := &vsockwatch.Heartbeat{URL: *heartbeatURL, Interval: *heartbeatInterval}
+		// Healthy gates the ping on every configured detector still running, so
+		// losing one (or having it detached) turns the external heartbeat red
+		// instead of the process vouching for itself with a bare liveness ping.
+		hb := &vsockwatch.Heartbeat{URL: *heartbeatURL, Interval: *heartbeatInterval, Healthy: health.allHealthy}
 		producersWG.Go(func() {
 			defer recoverDetector("heartbeat", nil)
 			err := hb.Run(ctx, func(err error) {
