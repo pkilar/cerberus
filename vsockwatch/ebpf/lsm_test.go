@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/ringbuf"
+
+	"github.com/pkilar/cerberus/vsockwatch"
 )
 
 // TestLSMObject_ParsesAsValidELF is the LSM-object mirror of
@@ -319,5 +322,134 @@ func TestLSMGuard_Consume_ReadErrorReturnsPromptly(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("consume() did not return after a non-context ring buffer read error (pollLoop never stopped)")
+	}
+}
+
+// scriptedRingReader hands out the given records one per Read, then fails with
+// done, which ends consume.
+type scriptedRingReader struct {
+	records [][]byte
+	done    error
+}
+
+func (r *scriptedRingReader) Read() (ringbuf.Record, error) {
+	if len(r.records) == 0 {
+		return ringbuf.Record{}, r.done
+	}
+	rec := r.records[0]
+	r.records = r.records[1:]
+	return ringbuf.Record{RawSample: rec}, nil
+}
+func (*scriptedRingReader) Close() error { return nil }
+
+// lsmEvent builds a raw lsm_events record for pid whose reported (ancestor)
+// cgroup id is cgroupID, resolving to exe.
+func lsmEvent(t *testing.T, pid uint32, cgroupID uint64, exe string) []byte {
+	t.Helper()
+	orig := resolveExe
+	resolveExe = func(uint32) (string, error) { return exe, nil }
+	t.Cleanup(func() { resolveExe = orig })
+	raw := make([]byte, eventSize)
+	binary.NativeEndian.PutUint32(raw[4:8], pid)
+	binary.NativeEndian.PutUint32(raw[8:12], 1000)
+	binary.NativeEndian.PutUint64(raw[16:24], cgroupID)
+	copy(raw[24:], "proc")
+	return raw
+}
+
+// runConsume drives one enforce-mode LSMGuard over a single event and returns
+// the blocker and shipper it used. pinned is the cgroup id the kernel policy
+// holds; current is what a fresh resolution of the slice returns.
+func runConsume(t *testing.T, raw []byte, pinned uint64, current func() (uint64, error)) (*fakeBlocker, *recordShipper) {
+	t.Helper()
+	blocker := &fakeBlocker{}
+	shipper := &recordShipper{}
+	g := &LSMGuard{
+		Allowlist:     vsockwatch.NewAllowlist("/usr/bin/ssh-cert-api", "no-such-user-for-test", "cerberus-api.service"),
+		Shipper:       shipper,
+		Blocker:       blocker,
+		sliceCgroupID: current,
+	}
+	g.enforceActive.Store(true)
+	g.pinnedCgroup.Store(pinned)
+	done := errors.New("script finished")
+	err := g.consume(t.Context(), &scriptedRingReader{records: [][]byte{raw}, done: done}, &fakePolicyWriter{}, time.Hour, nil)
+	if !errors.Is(err, done) {
+		t.Fatalf("consume() = %v, want the script's end-of-input error", err)
+	}
+	return blocker, shipper
+}
+
+func constID(id uint64) func() (uint64, error) { return func() (uint64, error) { return id, nil } }
+
+// An exe/uid-matching process whose cgroup merely disagrees classifies
+// Indeterminate -- which Verdict.Blockworthy documents as NOT block-worthy,
+// because it can be the legitimate ssh-cert-api. The LSM path used to kill it
+// anyway.
+func TestLSMGuard_Consume_NonBlockworthyEventIsNotKilled(t *testing.T) {
+	raw := lsmEvent(t, 4242, 999, "/usr/bin/ssh-cert-api")
+	blocker, shipper := runConsume(t, raw, 100, constID(100))
+
+	if got := blocker.count(); got != 0 {
+		t.Fatalf("blocker killed %d process(es) for a non-blockworthy (Indeterminate) event, want 0", got)
+	}
+	if got := len(shipper.snapshot()); got != 1 {
+		t.Errorf("shipped %d alerts, want 1 (the alert must still go out)", got)
+	}
+}
+
+func TestLSMGuard_Consume_AnomalousEventWithCurrentPinIsKilled(t *testing.T) {
+	raw := lsmEvent(t, 4242, 999, "/tmp/evil")
+	blocker, _ := runConsume(t, raw, 100, constID(100))
+
+	if got := blocker.count(); got != 1 || blocker.events[0].PID != 4242 {
+		t.Fatalf("blocker recorded %+v, want exactly one kill of pid 4242", blocker.events)
+	}
+}
+
+// The slice was recreated after startup: the kernel policy still holds the old
+// id, so every process (including the real API) mismatches. Even an event that
+// classifies Anomalous must not be killed on that stale id.
+func TestLSMGuard_Consume_RecreatedSliceIsReResolvedAndNotKilled(t *testing.T) {
+	raw := lsmEvent(t, 4242, 999, "/tmp/evil")
+	var calls atomic.Int32
+	current := func() (uint64, error) { calls.Add(1); return 200, nil } // slice now has a new inode
+	blocker, shipper := runConsume(t, raw, 100, current)
+
+	if calls.Load() == 0 {
+		t.Error("the slice cgroup id was not re-resolved before the kill decision")
+	}
+	if got := blocker.count(); got != 0 {
+		t.Fatalf("blocker killed %d process(es) on a stale slice id, want 0", got)
+	}
+	if got := len(shipper.snapshot()); got != 1 {
+		t.Errorf("shipped %d alerts, want 1", got)
+	}
+}
+
+func TestLSMGuard_Consume_UnresolvableSliceIsNotKilled(t *testing.T) {
+	raw := lsmEvent(t, 4242, 999, "/tmp/evil")
+	blocker, _ := runConsume(t, raw, 100, func() (uint64, error) { return 0, errors.New("slice gone") })
+	if got := blocker.count(); got != 0 {
+		t.Fatalf("blocker killed %d process(es) although the slice id could not be confirmed, want 0", got)
+	}
+}
+
+func TestLSMGuard_Consume_NoResolverIsNotKilled(t *testing.T) {
+	raw := lsmEvent(t, 4242, 999, "/tmp/evil")
+	blocker, _ := runConsume(t, raw, 100, nil)
+	if got := blocker.count(); got != 0 {
+		t.Fatalf("blocker killed %d process(es) with no way to re-resolve the slice, want 0", got)
+	}
+}
+
+// If the event's own reported ancestor already equals the freshly resolved
+// slice id, the process is inside the expected slice: the "mismatch" was the
+// stale pin, not an intruder.
+func TestLSMGuard_Consume_EventInsideCurrentSliceIsNotKilled(t *testing.T) {
+	raw := lsmEvent(t, 4242, 200, "/tmp/evil")
+	blocker, _ := runConsume(t, raw, 100, constID(200))
+	if got := blocker.count(); got != 0 {
+		t.Fatalf("blocker killed %d process(es) already inside the current slice, want 0", got)
 	}
 }
