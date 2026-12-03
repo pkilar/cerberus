@@ -1316,6 +1316,153 @@ func TestValidate_LDAPSRV(t *testing.T) {
 	}
 }
 
+// twoBackendLDAPConfig is validLDAPConfig plus a second backend "dev" for a
+// disjoint realm; its single group is bound to the first backend explicitly.
+func twoBackendLDAPConfig() Config {
+	c := validLDAPConfig()
+	dev := c.LDAP[0]
+	dev.Name = "dev"
+	dev.Realms = []string{"DEV.EXAMPLE.COM"}
+	dev.URL = "ldaps://ad.dev.example:636"
+	c.LDAP = append(c.LDAP, dev)
+	g := c.Groups["ssh-admins"]
+	g.LDAPBackend = "corp"
+	c.Groups["ssh-admins"] = g
+	return c
+}
+
+func TestValidate_LDAPBackendBinding(t *testing.T) {
+	tests := []struct {
+		name    string
+		build   func() Config
+		wantErr string // "" means valid
+	}{
+		{"single backend, implied", func() Config { return validLDAPConfig() }, ""},
+		{"single backend, explicit", func() Config {
+			c := validLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "corp"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, ""},
+		{"two backends, explicit", func() Config { return twoBackendLDAPConfig() }, ""},
+		{"two backends, group bound to the other one", func() Config {
+			c := twoBackendLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "dev"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, ""},
+		{"two backends, ldap_backend omitted", func() Config {
+			c := twoBackendLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = ""
+			c.Groups["ssh-admins"] = g
+			return c
+		}, `group 'ssh-admins' uses ldap_groups with 2 ldap backends configured (corp, dev); set ldap_backend`},
+		{"unknown backend", func() Config {
+			c := twoBackendLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "prod"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, `unknown ldap_backend "prod"`},
+		{"unknown backend, single-backend deployment", func() Config {
+			c := validLDAPConfig()
+			g := c.Groups["ssh-admins"]
+			g.LDAPBackend = "prod"
+			c.Groups["ssh-admins"] = g
+			return c
+		}, `unknown ldap_backend "prod"`},
+		{"ldap_backend without ldap_groups", func() Config {
+			c := validLDAPConfig()
+			c.Groups["static"] = Group{
+				Members:          []string{"alice@REALM.EXAMPLE.COM"},
+				LDAPBackend:      "corp",
+				CertificateRules: CertificateRules{Validity: "1h", AllowedPrincipals: PlainPrincipals("alice")},
+			}
+			return c
+		}, "ldap_backend is set but the group has no ldap_groups"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := tt.build()
+			c.applyDefaults()
+			err := c.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestEffectiveLDAPBackend(t *testing.T) {
+	t.Parallel()
+	one := validLDAPConfig()
+	if got, err := one.EffectiveLDAPBackend("ssh-admins"); err != nil || got != "corp" {
+		t.Fatalf("single backend implied: got %q, %v", got, err)
+	}
+	two := twoBackendLDAPConfig()
+	if got, err := two.EffectiveLDAPBackend("ssh-admins"); err != nil || got != "corp" {
+		t.Fatalf("explicit binding: got %q, %v", got, err)
+	}
+	// Validate must stay read-only: resolving the implied backend never writes
+	// it back into the group.
+	if one.Groups["ssh-admins"].LDAPBackend != "" {
+		t.Fatalf("EffectiveLDAPBackend mutated the config: %+v", one.Groups["ssh-admins"])
+	}
+	// A group with no ldap_groups has no LDAP backend.
+	static := validLDAPConfig()
+	static.Groups["static"] = Group{Members: []string{"a@R"}}
+	if got, err := static.EffectiveLDAPBackend("static"); err != nil || got != "" {
+		t.Fatalf("static group: got %q, %v", got, err)
+	}
+}
+
+func TestLoadConfig_LDAPBackendBinding(t *testing.T) {
+	const ldapBlocks = `ldap:
+  - name: corp
+    realms: [CORP.EXAMPLE.COM]
+    url: ldaps://ad.corp.example:636
+    user_base_dn: "DC=corp,DC=example"
+    user_filter: "(uid=%s)"
+    bind: {method: anonymous}
+  - name: dev
+    realms: [DEV.EXAMPLE.COM]
+    url: ldaps://ad.dev.example:636
+    user_base_dn: "DC=dev,DC=example"
+    user_filter: "(uid=%s)"
+    bind: {method: anonymous}
+`
+	groupYAML := func(extra string) string {
+		return ldapBlocks + `keytab_path: "/etc/keytab/test.keytab"
+groups:
+  root-users:
+    ldap_groups: ["CN=root,DC=example"]
+` + extra + `    certificate_rules:
+      validity: "1h"
+      allowed_principals: [root]
+`
+	}
+	cfg, err := LoadConfig(writeConfigFile(t, groupYAML("    ldap_backend: dev\n")))
+	if err != nil {
+		t.Fatalf("explicit binding must load: %v", err)
+	}
+	if got := cfg.Groups["root-users"].LDAPBackend; got != "dev" {
+		t.Fatalf("ldap_backend = %q, want dev", got)
+	}
+	_, err = LoadConfig(writeConfigFile(t, groupYAML("")))
+	if err == nil || !strings.Contains(err.Error(), "root-users") || !strings.Contains(err.Error(), "corp, dev") {
+		t.Fatalf("want an error naming the group and listing both backends, got %v", err)
+	}
+}
+
 func TestValidate_LDAPURLScheme(t *testing.T) {
 	tests := []struct {
 		name    string

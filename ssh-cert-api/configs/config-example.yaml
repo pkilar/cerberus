@@ -219,6 +219,15 @@ observability_http:
 # Per-group rules:
 #   - A group is either `members:` (static) OR `ldap_groups:` (LDAP-backed),
 #     never both. Validated at startup.
+#   - `ldap_backend: <backend name>` ties an LDAP-backed group to the directory
+#     its `ldap_groups` DNs come from. A DN names no directory, so without this
+#     the same DN served by two backends (a dev directory cloned from prod)
+#     would bind a user of one directory to a group meant for the other. With
+#     exactly one backend it may be omitted (that backend is implied); with two
+#     or more it is REQUIRED on every group that uses `ldap_groups`, and the
+#     service refuses to start without it. A group matches only users resolved
+#     by the backend it names. Setting it on a group without `ldap_groups`, or
+#     naming a backend that does not exist, is also refused.
 #   - LDAP failure for an LDAP-backed group fails closed (denies the
 #     request). Static groups are unaffected by LDAP state.
 #
@@ -463,8 +472,12 @@ groups:
   # exactly as the directory returns it. Confirm the real value with:
   #   ldapsearch -x -H <url> -b <user_base_dn> '(<user_filter with uid>)' memberOf
   #
+  # With two or more `ldap:` backends every ldap_groups group must also name its
+  # backend, e.g. `ldap_backend: corp-ad` (a single backend is implied).
+  #
   # Active Directory:
   # ssh-admins:
+  #   ldap_backend: corp-ad          # required with 2+ backends; optional with one
   #   ldap_groups:
   #     - "CN=ssh-admins,OU=Groups,DC=corp,DC=example"
   #   certificate_rules:

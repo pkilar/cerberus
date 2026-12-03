@@ -160,9 +160,16 @@ type OAuthConfig struct {
 // OIDC `oidc_groups:` — never more than one. Enforced by Validate, so operators
 // wanting hybrid behavior must split into separate groups (the
 // first-alphabetical rule still applies across them).
+//
+// LDAPBackend names the LDAP backend whose directory the ldap_groups DNs belong
+// to. Omitted, it means the only configured backend; with two or more backends it
+// is required (see Config.EffectiveLDAPBackend). Its JSON tag is omitempty so a
+// config that does not use it keeps the PolicyFingerprint it had before the field
+// existed.
 type Group struct {
 	Members          []string         `yaml:"members"`
 	LDAPGroups       []string         `yaml:"ldap_groups"`
+	LDAPBackend      string           `yaml:"ldap_backend" json:",omitempty"`
 	OIDCGroups       []string         `yaml:"oidc_groups"`
 	CertificateRules CertificateRules `yaml:"certificate_rules"`
 }
@@ -366,6 +373,41 @@ func decodeStrict(data []byte) (Config, error) {
 	return cfg, nil
 }
 
+// EffectiveLDAPBackend returns the name of the LDAP backend whose directory
+// answers for the group's ldap_groups, or "" for a group with no ldap_groups.
+// An explicit ldap_backend wins and must name a configured backend; without one
+// the single configured backend is implied, and two or more are an error rather
+// than a guess: a DN carries no directory identity, so the same DN served by two
+// backends (a dev directory cloned from prod) would otherwise bind a user of
+// one directory to a group meant for the other. It never writes the result back
+// into the Config, so Validate stays read-only.
+func (c *Config) EffectiveLDAPBackend(groupName string) (string, error) {
+	g, ok := c.Groups[groupName]
+	if !ok || len(g.LDAPGroups) == 0 {
+		return "", nil
+	}
+	names := make([]string, len(c.LDAP))
+	for i, b := range c.LDAP {
+		names[i] = b.Name
+	}
+	switch {
+	case g.LDAPBackend != "":
+		if !slices.Contains(names, g.LDAPBackend) {
+			return "", fmt.Errorf("group '%s': unknown ldap_backend %q (configured backends: %s)",
+				groupName, g.LDAPBackend, strings.Join(names, ", "))
+		}
+		return g.LDAPBackend, nil
+	case len(names) == 0:
+		return "", fmt.Errorf("group '%s' references ldap_groups but no ldap: backends are configured", groupName)
+	case len(names) == 1:
+		return names[0], nil
+	default:
+		return "", fmt.Errorf("group '%s' uses ldap_groups with %d ldap backends configured (%s); "+
+			"set ldap_backend to the backend whose directory these groups come from",
+			groupName, len(names), strings.Join(names, ", "))
+	}
+}
+
 // applyDefaults sets fields that have a sensible fallback when omitted from
 // the YAML. Defaults are operational (Listen address, TLS file paths); fields
 // that must be supplied (keytab path, groups) are not defaulted.
@@ -519,8 +561,13 @@ func (c *Config) Validate() error {
 		if sources > 1 {
 			return fmt.Errorf("group '%s': members, ldap_groups, and oidc_groups are mutually exclusive — split into separate groups", name)
 		}
-		if hasLDAP && len(c.LDAP) == 0 {
-			return fmt.Errorf("group '%s' references ldap_groups but no ldap: backends are configured", name)
+		if group.LDAPBackend != "" && !hasLDAP {
+			return fmt.Errorf("group '%s': ldap_backend is set but the group has no ldap_groups", name)
+		}
+		if hasLDAP {
+			if _, err := c.EffectiveLDAPBackend(name); err != nil {
+				return err
+			}
 		}
 		if hasOIDC && !c.OAuth.Enabled {
 			return fmt.Errorf("group '%s' references oidc_groups but oauth is not enabled", name)

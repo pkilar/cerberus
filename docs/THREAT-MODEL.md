@@ -178,6 +178,7 @@ allowlist (rejecting `none`/HS* at config load and at verification) and mandator
 | `EDGE-1` | Medium | 5.4 | ST | SPNEGO ticket replay within the 5-minute clock-skew window |
 | `EDGE-6` | Medium | 5.4 | DE | Unauthenticated /health flood starving enclave connection budget |
 | `AUTHZ-12` | Medium | 5.4 | E | Wildcard allowed_principals: literal '*' in cert principal rejected client-side but no server-side guard |
+| `AUTHZ-17` | Medium | 5.4 | E | An LDAP group DN is matched against every backend: identical DNs in two directories (dev cloned from prod) bind a user of one to a group meant for the other |
 | `DOS-8` | Medium | 5.4 | D | LDAP backend outage causes per-request timeout saturation on /sign for LDAP-backed groups |
 | `SIGN-7` | Medium | 5.4 | RI | KeyId field carries Kerberos principal from host — audit log tampering if host is compromised |
 | `SIGN-8` | Medium | 5.4 | DE | Signing with an uninitialized CA signer — service unavailability window |
@@ -521,6 +522,7 @@ This surface exists only when the optional `oauth:` block is enabled; when disab
 | `EDGE-1` | Medium | 5.4 | ST | SPNEGO ticket replay within the 5-minute clock-skew window | gokrb5 `IsReplay()` per-principal in-memory cache `service/APExchange.go:25-28`; GC'd at `MaxClockSkew` |
 | `EDGE-6` | Medium | 5.4 | DE | Unauthenticated /health flood starving enclave connection budget | `/health` reads only the cached snapshot (`health.go:99`); never opens VSOCK on the request path |
 | `AUTHZ-12` | Medium | 5.4 | E | Literal '*' principal rejected client-side but no server-side guard | Explicit `if p=="*"` 400 check `server.go:232-237`; cert issued for the requested principals (or their configured mapping) only; `*` is never issued and may be neither key nor target of a mapping (`config.Validate`) |
+| `AUTHZ-17` | Medium | 5.4 | E | An LDAP group DN carries no directory identity, so identical DNs in two backends bind a user of one directory to a group meant for the other | Each `ldap_groups` group is bound to one backend (`ldap_backend`, implied when exactly one backend exists, required otherwise; `config.EffectiveLDAPBackend`, enforced by `config.Validate` and again by `NewCasbinAuthorizer`). The resolver reports which backend answered and a binding matches only that backend's users (`casbin.go` `candidateGroups`). Realm routing splits the principal at the last `@`, as the rest of the package does. `ldap_backend` is `omitempty` in the policy fingerprint, so existing configs keep their fingerprint. Regression: `TestAuthorize_LDAPGroupDoesNotMatchAcrossBackends` |
 | `DOS-8` | Medium | 5.4 | D | LDAP outage → per-request timeout saturation on /sign | Positive TTL cache + singleflight collapse `cache.go:56-83`; bounded per-backend timeout |
 | `SIGN-7` | Medium | 5.4 | RI | KeyId carries host-supplied principal — audit tampering if host compromised | Non-empty KeyId enforced `sign-public-key.go:159-162`; `sign.cert_issued` audit event |
 | `SIGN-8` | Medium | 5.4 | DE | Signing with an uninitialized CA signer — availability window | `handleSignSshKey` returns error (not panic) on nil `caSigner` `main.go:303-318`; double-checked in `SignPublicKey` |

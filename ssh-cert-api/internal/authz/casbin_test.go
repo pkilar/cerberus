@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -10,11 +11,23 @@ import (
 )
 
 func newTestConfig(groups map[string]config.Group) *config.Config {
-	return &config.Config{
+	cfg := &config.Config{
 		Groups:     groups,
 		KeytabPath: "/etc/krb5.keytab",
 	}
+	// A group with ldap_groups needs a backend to belong to; the single default
+	// one is what fakeLDAPResolver reports as having answered.
+	for _, g := range groups {
+		if len(g.LDAPGroups) > 0 {
+			cfg.LDAP = []config.LDAPBackend{{Name: fakeBackendName}}
+			break
+		}
+	}
+	return cfg
 }
+
+// fakeBackendName is the backend fakeLDAPResolver reports unless told otherwise.
+const fakeBackendName = "corp"
 
 func TestAuthorize_BasicAllow(t *testing.T) {
 	t.Parallel()
@@ -456,21 +469,23 @@ func TestAuthorize_CertificateRulesReturned(t *testing.T) {
 // resolver is reached (or not) for a given principal.
 type fakeLDAPResolver struct {
 	dns       []string
+	backend   string // backend reported as having answered; fakeBackendName when empty
 	ok        bool
 	err       error
 	calls     int
 	resultsBy map[string][]string // optional per-principal override
 }
 
-func (f *fakeLDAPResolver) GroupsForPrincipal(_ context.Context, principal string) ([]string, bool, error) {
+func (f *fakeLDAPResolver) GroupsForPrincipal(_ context.Context, principal string) ([]string, string, bool, error) {
 	f.calls++
+	backend := cmp.Or(f.backend, fakeBackendName)
 	if f.err != nil {
-		return nil, false, f.err
+		return nil, "", false, f.err
 	}
 	if dns, ok := f.resultsBy[principal]; ok {
-		return dns, true, nil
+		return dns, backend, true, nil
 	}
-	return f.dns, f.ok, nil
+	return f.dns, backend, f.ok, nil
 }
 
 func TestAuthorize_LDAPGrantsMembership(t *testing.T) {
@@ -658,7 +673,7 @@ func TestAuthorize_LDAPPrecedenceConfigStable(t *testing.T) {
 func TestLDAPResolver_MalformedPrincipal(t *testing.T) {
 	t.Parallel()
 	r := NewLDAPResolver(nil, map[string]string{"REALM": "corp"})
-	_, ok, err := r.GroupsForPrincipal(t.Context(), "no-at-sign")
+	_, _, ok, err := r.GroupsForPrincipal(t.Context(), "no-at-sign")
 	if ok || err == nil {
 		t.Errorf("expected (false, error) for malformed principal, got ok=%v err=%v", ok, err)
 	}
