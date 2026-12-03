@@ -8,7 +8,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/asn1"
+	"encoding/hex"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -282,6 +285,42 @@ func TestDecryptCMSEnvelope_Truncated(t *testing.T) {
 				t.Errorf("truncation to %d bytes: expected error", cut)
 			}
 		})
+	}
+}
+
+// TestDecryptCMSEnvelope_TrailingData requires an envelope followed by extra
+// bytes to be refused. The CMS parser used to convert only the first BER object
+// and drop whatever came after it, so a genuine envelope with bytes appended
+// still decrypted: the input was malleable without the key.
+func TestDecryptCMSEnvelope_TrailingData(t *testing.T) {
+	t.Parallel()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := fixedKeyProvider(key)
+
+	forms := []struct {
+		name string
+		form envelopeForm
+	}{{"DER", formDER}, {"BER indefinite", formBERIndefinite}}
+	for _, f := range forms {
+		envelope := buildCMSEnvelope(t, &key.PublicKey, []byte("hello"), f.form)
+		// The envelope alone must decrypt, so a refusal below can only come
+		// from the bytes appended to it.
+		if _, err := p.DecryptCMSEnvelope(envelope); err != nil {
+			t.Fatalf("%s envelope without a trailer: %v", f.name, err)
+		}
+		for _, trailer := range [][]byte{{0x00}, {0x00, 0x00}, []byte("TRAILINGGARBAGE")} {
+			t.Run(f.name+"/"+hex.EncodeToString(trailer), func(t *testing.T) {
+				t.Parallel()
+				_, err := p.DecryptCMSEnvelope(append(slices.Clone(envelope), trailer...))
+				if err == nil || !strings.Contains(err.Error(), "trailing data") {
+					t.Fatalf("DecryptCMSEnvelope with %d trailing bytes: err = %v, want a trailing-data error",
+						len(trailer), err)
+				}
+			})
+		}
 	}
 }
 

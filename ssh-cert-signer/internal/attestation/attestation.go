@@ -153,9 +153,10 @@ func (p *Provider) GenerateAttestationDoc() ([]byte, error) {
 // KMS emits BER (with indefinite-length wrappers and occasionally a
 // constructed encrypted-content OCTET STRING), which Go's encoding/asn1
 // rejects. We delegate to the github.com/pkilar/nitro-enclaves-sdk-go cms
-// package (our hard fork of edgebit's SDK, carrying a ber2der data-race fix),
-// which performs a BER→DER pass and concatenates constructed OCTET STRINGs
-// before unmarshaling — the same path AWS's reference implementations take.
+// package (our hard fork of edgebit's SDK, carrying a ber2der data-race fix
+// and, since v1.2.2, refusing bytes after the envelope), which performs a
+// BER→DER pass and concatenates constructed OCTET STRINGs before
+// unmarshaling — the same path AWS's reference implementations take.
 //
 // Every call that finds a key consumes it: before returning, whatever the
 // outcome (success, error, the size-limit rejection or a recovered panic), the
