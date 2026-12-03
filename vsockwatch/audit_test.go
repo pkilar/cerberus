@@ -456,3 +456,37 @@ func TestAuditWatcher_Run_DoesNotCallOnReadyIfOpenFails(t *testing.T) {
 		t.Fatalf("onReady called %d times, want 0 when Run fails before entering its loop", got)
 	}
 }
+
+// TestCorrelator_PairsSocketcallGroup pins that the correlator handles the
+// record group a 32-bit socketcall(2) connect produces: SYSCALL (syscall=102,
+// the multiplexer, not connect), an extra SOCKETCALL record, and SOCKADDR (the
+// kernel's move_addr_to_kernel audits the sockaddr for socketcall exactly as
+// for connect). The correlator never keys on the syscall number, and ignores
+// record types it does not know, so the b32 socketcall rule in
+// packaging/audit-rules/61-cerberus-vsock.rules needs no code change.
+func TestCorrelator_PairsSocketcallGroup(t *testing.T) {
+	c := newCorrelator()
+	lines := []string{
+		`type=SYSCALL msg=audit(9.000:9): arch=40000003 syscall=102 success=yes exit=0 a0=3 pid=4242 uid=999 gid=999 comm="evil32" exe="/tmp/evil32" key="cerberus_vsock_watch"`,
+		`type=SOCKETCALL msg=audit(9.000:9): nargs=3 a0=3 a1=ffd0c2a0 a2=10`,
+		`type=SOCKADDR msg=audit(9.000:9): saddr=` + sockaddrVMHex(40, 5000, 16),
+	}
+	var ev Event
+	var ok bool
+	for i, line := range lines {
+		rec, parsed := parseAuditLine(line)
+		if !parsed {
+			t.Fatalf("line %d did not parse: %s", i, line)
+		}
+		ev, ok = c.feed(rec)
+		if i < len(lines)-1 && ok {
+			t.Fatalf("emitted an event before the SOCKADDR record (after line %d)", i)
+		}
+	}
+	if !ok {
+		t.Fatal("no event once SYSCALL+SOCKETCALL+SOCKADDR were all fed")
+	}
+	if ev.PID != 4242 || ev.Exe != "/tmp/evil32" || !ev.Addr.IsEnclaveTarget() {
+		t.Errorf("got %+v", ev)
+	}
+}

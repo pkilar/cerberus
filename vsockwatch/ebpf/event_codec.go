@@ -9,10 +9,32 @@ import (
 )
 
 // eventSize matches sizeof(struct vsock_connect_event) in vsock_connect.c
-// (and vsock_lsm.c, which reuses the identical struct): 4+4+4+4 (pid, tgid,
+// (and vsock_lsm.c, which uses the same 40-byte layout): 4+4+4+4 (flags or tid, tgid,
 // uid, gid) + 8 (cgroup_id) + 16 (comm) = 40 bytes, no padding since
 // cgroup_id falls on an 8-byte-aligned offset already.
 const eventSize = 40
+
+// evFlagAddrUnreadable is bit 0 of the first 32-bit word of a TRACEPOINT event
+// (struct vsock_connect_event.flags in vsock_connect.c): the program saw a
+// connect() whose sockaddr bpf_probe_read_user could not read, so it could not
+// tell whether the target was the enclave. The LSM program's event keeps the
+// kernel tid in that word and never sets this -- see decodeEvent.
+const evFlagAddrUnreadable uint32 = 1 << 0
+
+// decodeConnectEvent decodes a tracepoint (vsock_connect.c) event: decodeEvent
+// plus the flags word. Only the tracepoint's events carry flags; LSMGuard must
+// keep using decodeEvent, whose first word is a tid.
+func decodeConnectEvent(raw []byte) (vsockwatch.Event, error) {
+	ev, err := decodeEvent(raw)
+	if err != nil {
+		return vsockwatch.Event{}, err
+	}
+	if binary.NativeEndian.Uint32(raw[0:4])&evFlagAddrUnreadable != 0 {
+		ev.AddrUnreadable = true
+		ev.Addr = vsockwatch.VMAddr{} // never saw the target; do not claim the enclave
+	}
+	return ev, nil
+}
 
 // decodeEvent parses raw ring buffer bytes into a vsockwatch.Event. raw must
 // be exactly eventSize bytes, matching struct vsock_connect_event field-for-
@@ -24,8 +46,10 @@ func decodeEvent(raw []byte) (vsockwatch.Event, error) {
 		return vsockwatch.Event{}, fmt.Errorf("vsockwatch/ebpf: ring buffer record too short: got %d bytes, want %d", len(raw), eventSize)
 	}
 
-	// raw[0:4] is the C struct's "pid" field (the kernel tid) — intentionally
-	// not decoded; "tgid" below is the userspace-visible pid we actually want.
+	// raw[0:4] is the C struct's first word: the kernel tid for the LSM
+	// program, flags for the tracepoint program (see decodeConnectEvent).
+	// Intentionally not decoded here; "tgid" below is the userspace-visible
+	// pid we actually want.
 	tgid := binary.NativeEndian.Uint32(raw[4:8])
 	uid := binary.NativeEndian.Uint32(raw[8:12])
 	gid := binary.NativeEndian.Uint32(raw[12:16])

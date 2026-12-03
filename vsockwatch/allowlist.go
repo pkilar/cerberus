@@ -121,6 +121,13 @@ type Classification struct {
 // match, so the event is treated as Indeterminate (alert-worthy) rather than
 // silently passed as Expected.
 func (a *Allowlist) Classify(ev Event) Classification {
+	if ev.AddrUnreadable {
+		// The target is unknown, so this cannot be waved through as "not an
+		// enclave-bound connection" below, and cannot be Anomalous either (we
+		// cannot even say it targeted the enclave): Indeterminate alerts and
+		// is never Blockworthy.
+		return Classification{Verdict: Indeterminate, Reason: "connect() destination address was unreadable to the probe; target unknown"}
+	}
 	if !ev.Addr.IsEnclaveTarget() {
 		// Should not happen if the caller only feeds enclave-bound events,
 		// but keep this defensive: never alert on traffic that isn't

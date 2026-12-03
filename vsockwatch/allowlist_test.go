@@ -3,6 +3,7 @@ package vsockwatch
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -348,5 +349,29 @@ func TestAllowlist_CgroupID_ResolvesUnderConfiguredSlice(t *testing.T) {
 	oldAssumption.CgroupRoot = dir
 	if _, err := oldAssumption.CgroupID(); err == nil {
 		t.Error("CgroupID() under the old system.slice assumption unexpectedly succeeded -- this test no longer distinguishes the bug from the fix")
+	}
+}
+
+// TestClassify_AddrUnreadable_Indeterminate: when the eBPF probe could not read
+// the sockaddr (e.g. a page the process never touched, which the program cannot
+// fault in, yet which the kernel's own copy at connect() would), the target is
+// unknown. That must alert -- never pass -- even for a caller whose exe/uid/
+// cgroup all match, and must never be Blockworthy: we cannot even say the
+// connect targeted the enclave.
+func TestClassify_AddrUnreadable_Indeterminate(t *testing.T) {
+	a := testAllowlist(999, nil, 777, nil)
+	ev := baseEvent()
+	ev.Addr = VMAddr{}
+	ev.AddrUnreadable = true
+	ev.CgroupID = 777
+	cls := a.Classify(ev)
+	if cls.Verdict != Indeterminate {
+		t.Fatalf("Verdict = %v (%s), want Indeterminate", cls.Verdict, cls.Reason)
+	}
+	if cls.Verdict.Blockworthy() {
+		t.Error("an unreadable-address event must never be Blockworthy: the target is unknown")
+	}
+	if !strings.Contains(cls.Reason, "unreadable") {
+		t.Errorf("Reason = %q, want it to say the address was unreadable", cls.Reason)
 	}
 }

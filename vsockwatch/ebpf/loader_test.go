@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	cilium "github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 
 	"github.com/pkilar/cerberus/vsockwatch"
 )
@@ -177,5 +178,107 @@ func TestDecodeEvent_BlockworthyWiring(t *testing.T) {
 	}
 	if blocker.count() != 1 || blocker.events[0].PID != 4242 {
 		t.Fatalf("blocker recorded %+v, want one event with PID 4242", blocker.events)
+	}
+}
+
+// TestDecodeConnectEvent_AddrUnreadableFlag pins the tracepoint program's
+// "address unreadable" marker: bit 0 of the first 32-bit word of the event
+// (struct vsock_connect_event.flags in vsock_connect.c). The event's Addr must
+// NOT claim an enclave target -- the program never saw one.
+func TestDecodeConnectEvent_AddrUnreadableFlag(t *testing.T) {
+	origResolveExe := resolveExe
+	resolveExe = func(uint32) (string, error) { return "/usr/bin/ssh-cert-api", nil }
+	t.Cleanup(func() { resolveExe = origResolveExe })
+
+	raw := make([]byte, eventSize)
+	binary.NativeEndian.PutUint32(raw[0:4], evFlagAddrUnreadable)
+	binary.NativeEndian.PutUint32(raw[4:8], 4242)
+	copy(raw[24:40], "probe")
+
+	ev, err := decodeConnectEvent(raw)
+	if err != nil {
+		t.Fatalf("decodeConnectEvent: %v", err)
+	}
+	if !ev.AddrUnreadable {
+		t.Error("AddrUnreadable = false, want true when the flag bit is set")
+	}
+	if ev.Addr.IsEnclaveTarget() {
+		t.Error("Addr.IsEnclaveTarget() = true for an event whose address was never read")
+	}
+	if ev.PID != 4242 {
+		t.Errorf("PID = %d, want 4242", ev.PID)
+	}
+}
+
+func TestDecodeConnectEvent_FlagClearMeansEnclaveTarget(t *testing.T) {
+	origResolveExe := resolveExe
+	resolveExe = func(uint32) (string, error) { return "/x", nil }
+	t.Cleanup(func() { resolveExe = origResolveExe })
+
+	raw := make([]byte, eventSize)
+	binary.NativeEndian.PutUint32(raw[4:8], 4242)
+	ev, err := decodeConnectEvent(raw)
+	if err != nil {
+		t.Fatalf("decodeConnectEvent: %v", err)
+	}
+	if ev.AddrUnreadable || !ev.Addr.IsEnclaveTarget() {
+		t.Errorf("flags=0 must decode as a normal enclave-bound event, got AddrUnreadable=%v Addr=%+v", ev.AddrUnreadable, ev.Addr)
+	}
+}
+
+// TestDecodeEvent_IgnoresFirstWord: the LSM program's first word is the kernel
+// tid, not flags, so the shared decodeEvent (LSMGuard's decoder) must never
+// interpret it -- a tid with bit 0 set would otherwise read as "unreadable".
+func TestDecodeEvent_IgnoresFirstWord(t *testing.T) {
+	origResolveExe := resolveExe
+	resolveExe = func(uint32) (string, error) { return "/x", nil }
+	t.Cleanup(func() { resolveExe = origResolveExe })
+
+	raw := make([]byte, eventSize)
+	binary.NativeEndian.PutUint32(raw[0:4], 0xffffffff) // a tid
+	binary.NativeEndian.PutUint32(raw[4:8], 4242)
+	ev, err := decodeEvent(raw)
+	if err != nil {
+		t.Fatalf("decodeEvent: %v", err)
+	}
+	if ev.AddrUnreadable {
+		t.Error("decodeEvent set AddrUnreadable from the LSM event's tid word")
+	}
+}
+
+// TestConnectObject_EventSizePinned pins the compiled tracepoint object's
+// event size against eventSize: bpf_ringbuf_reserve(&events, sizeof(*ev), 0)
+// must reserve exactly the 40 bytes decodeConnectEvent expects. Field OFFSETS
+// are pinned on the C side by _Static_asserts in vsock_connect.c (compile
+// time, against the same struct the program fills in) and on the Go side by
+// TestDecodeConnectEvent_AddrUnreadableFlag, so a layout change must touch
+// all three in lockstep. (The struct itself is not reachable from the object's
+// BTF -- it is only used through a pointer local -- hence the instruction
+// scan rather than a BTF member check.)
+func TestConnectObject_EventSizePinned(t *testing.T) {
+	spec, err := cilium.LoadCollectionSpecFromReader(bytes.NewReader(programObject))
+	if err != nil {
+		t.Fatalf("LoadCollectionSpecFromReader: %v", err)
+	}
+	prog, ok := spec.Programs["handle_sys_enter_connect"]
+	if !ok {
+		t.Fatal("embedded object has no handle_sys_enter_connect program")
+	}
+	size := int64(-1)
+	for i, ins := range prog.Instructions {
+		if !ins.IsBuiltinCall() || ins.Constant != int64(asm.FnRingbufReserve) {
+			continue
+		}
+		for j := i - 1; j >= 0; j-- {
+			prev := prog.Instructions[j]
+			if prev.Dst == asm.R2 && prev.OpCode.ALUOp() == asm.Mov && prev.OpCode.Source() == asm.ImmSource {
+				size = prev.Constant
+				break
+			}
+		}
+		break
+	}
+	if size != eventSize {
+		t.Errorf("bpf_ringbuf_reserve size = %d, want %d (struct vsock_connect_event vs eventSize drifted)", size, eventSize)
 	}
 }
