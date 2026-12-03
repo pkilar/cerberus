@@ -74,9 +74,22 @@ CERBERUS_VSOCK_WATCH_TAMPER_CHECK_INTERVAL=30s
 # Runtime toggle for enforce mode without a restart: contents ("true"/
 # "false") of this file are polled every LSM_POLL_INTERVAL and override
 # LSM_ENFORCE; missing/malformed content leaves the mode unchanged. Must stay
-# writable only by this service's account (RuntimeDirectoryMode=0750) — an
-# unprivileged local user able to write it could silently disable enforcement.
+# writable only by root or this service's account: an unprivileged local user
+# able to write it could silently disable enforcement. The directory is readable
+# by everyone (RuntimeDirectoryMode=0755, for the status file below) but only
+# its owner can create files in it, and a toggle file that is group- or
+# world-writable is ignored with a vsockwatch.lsm.enforce_state_file.insecure
+# warning. As root, `echo true > <path>` under the default umask (022) is fine.
 # CERBERUS_VSOCK_WATCH_LSM_ENFORCE_STATE_FILE=/run/cerberus-vsock-watch/lsm-enforce
+#
+# Where this service publishes the LSM gate's effective mode -- one word,
+# "enforce", "monitor" or "off" -- for cerberus-api, which warns at startup
+# (startup.vsock_unenforced) unless it reads "enforce". While the gate is not
+# enforcing, ANY local account can connect to the enclave's VSOCK port and ask
+# it to sign certificates directly; this service also logs
+# vsockwatch.lsm.unenforced at startup in that case. Empty disables publishing
+# (cerberus-api then always warns).
+# CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE=/run/cerberus-vsock-watch/lsm-status
 #
 # How often the LSM gate's LSM_ENFORCE_STATE_FILE runtime toggle is
 # re-checked (the cgroup pin is resolved once at startup, not polled):

@@ -34,7 +34,10 @@ LimitNOFILE=65536
 # LSM gate's enforcement (docs/vsock-connect-detection.md §4.6) — get the
 # mode wrong here and the toggle file becomes a local bypass.
 RuntimeDirectory=cerberus-vsock-watch
-RuntimeDirectoryMode=0750
+# 0755 because cerberus-api (User=cerberus) must read lsm-status here; nothing
+# in it is secret and only cerberus-audit (and root) can write it. The
+# lsm-enforce toggle's own mode is checked: group/world-writable is ignored.
+RuntimeDirectoryMode=0755
 
 # CAP_BPF/CAP_PERFMON: load and attach the eBPF probes. On a mainline kernel >=
 # 6.1 these two are sufficient: bpf_prog_load() (kernel/bpf/syscall.c) gates on

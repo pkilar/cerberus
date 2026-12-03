@@ -550,13 +550,32 @@ sudo /usr/libexec/cerberus/run-enclave.sh status
 
 Environment variables are managed via sysconfig files rather than inline in the systemd unit.
 
-**`/etc/sysconfig/cerberus-api`**: `CONFIG_PATH`, `AWS_REGION`, `KMS_POLICY_CANARY_PATH` (optional), `CERBERUS_SIGNER_ENDPOINT` (optional), `DEBUG` (the keytab path is set in `config.yaml` via `keytab_path`, not here)
+**`/etc/sysconfig/cerberus-api`**: `CONFIG_PATH`, `AWS_REGION`, `KMS_POLICY_CANARY_PATH` (optional), `CERBERUS_SIGNER_ENDPOINT` (optional), `DEBUG`, `CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE` (optional; where it reads vsock-watch's LSM gate mode — see [Preventive LSM gate prerequisites](#preventive-lsm-gate-prerequisites)) (the keytab path is set in `config.yaml` via `keytab_path`, not here)
 
 **`/etc/sysconfig/cerberus-signer`**: `EIF_PATH`, `ENCLAVE_CID`, `ENCLAVE_CPU_COUNT`, `ENCLAVE_MEMORY_MIB`, `ENCLAVE_DEBUG` (the older `ARCH` variable was removed; `EIF_PATH` is now a single arch-less path — `/usr/share/cerberus/ssh-cert-signer.eif` — that operators populate post-install by renaming the per-arch build output)
 
-**`/etc/sysconfig/cerberus-vsock-watch`** (optional package): `CERBERUS_VSOCK_WATCH_EXE_PATH`, `_USERNAME`, `_UNIT` (the expected `ssh-cert-api` identity), `_AUDIT_LOG`, `_WEBHOOK_URL` (a Slack Incoming Webhook URL is auto-detected and formatted correctly), `_WEBHOOK_FORMAT` (force `slack` or `generic`), `_HEARTBEAT_URL`, `_HEARTBEAT_INTERVAL`, `_TAMPER_CHECK_INTERVAL`, `_DISABLE_EBPF`, `_BLOCK` — plus the preventive LSM gate's `_LSM_MONITOR`, `_LSM_ENFORCE` (requires `_LSM_MONITOR` also be set — a hard startup error otherwise; see [Preventive LSM gate prerequisites](#preventive-lsm-gate-prerequisites) below), `_API_SLICE` (the dedicated systemd slice the LSM gate pins its cgroup-ancestry check against; defaults to `<unit base name>.slice` derived from `_UNIT`), `_LSM_ENFORCE_STATE_FILE`, `_LSM_POLL_INTERVAL` (`docs/vsock-connect-detection.md` §4.6)
+**`/etc/sysconfig/cerberus-vsock-watch`** (optional package): `CERBERUS_VSOCK_WATCH_EXE_PATH`, `_USERNAME`, `_UNIT` (the expected `ssh-cert-api` identity), `_AUDIT_LOG`, `_WEBHOOK_URL` (a Slack Incoming Webhook URL is auto-detected and formatted correctly), `_WEBHOOK_FORMAT` (force `slack` or `generic`), `_HEARTBEAT_URL`, `_HEARTBEAT_INTERVAL`, `_TAMPER_CHECK_INTERVAL`, `_DISABLE_EBPF`, `_BLOCK` — plus the preventive LSM gate's `_LSM_MONITOR`, `_LSM_ENFORCE` (requires `_LSM_MONITOR` also be set — a hard startup error otherwise; see [Preventive LSM gate prerequisites](#preventive-lsm-gate-prerequisites) below), `_API_SLICE` (the dedicated systemd slice the LSM gate pins its cgroup-ancestry check against; defaults to `<unit base name>.slice` derived from `_UNIT`), `_LSM_ENFORCE_STATE_FILE`, `_LSM_STATUS_FILE` (where the gate's effective mode is published for `cerberus-api`), `_LSM_POLL_INTERVAL` (`docs/vsock-connect-detection.md` §4.6)
 
 #### Preventive LSM gate prerequisites
+
+**Until `--lsm-enforce` is on, any local account can reach the enclave.** The enclave signs whatever arrives on its
+VSOCK port and cannot tell `ssh-cert-api` from any other process, so on a host without the gate in enforce mode an
+unprivileged local user can connect to CID 16 port 5000 and obtain a certificate for any principal, bypassing
+Kerberos, Casbin and the rate limiter (`docs/THREAT-MODEL.md` `SIGN-1`). The detectors and `--lsm-monitor` alert on
+that connect; only `--lsm-enforce` denies it. Both services warn at startup while that is the case:
+
+| Event | Logged by | When |
+|---|---|---|
+| `vsockwatch.lsm.unenforced` (Warn) | `cerberus-vsock-watch` | `--lsm-enforce` is off |
+| `startup.vsock_unenforced` (Warn) | `cerberus-api`, after the CA key load | `/run/cerberus-vsock-watch/lsm-status` is missing or does not say `enforce` |
+| `startup.vsock_enforced` (Info) | `cerberus-api` | the status file says `enforce` |
+
+`cerberus-vsock-watch` writes that status file itself — `enforce`, `monitor` or `off` — and updates it when the runtime
+toggle changes the mode; it says `enforce` only once the gate is attached with its API-slice policy in place. The file
+lives in vsock-watch's `RuntimeDirectory`, so it disappears when that service stops. The directory is mode `0755` so
+`cerberus-api` can read it; vsock-watch ignores (and logs `vsockwatch.lsm.enforce_state_file.insecure` for) an
+`lsm-enforce` toggle file that is group- or world-writable, so the wider directory mode cannot let another account
+switch enforcement off.
 
 `--lsm-monitor`/`--lsm-enforce` (docs/vsock-connect-detection.md §4.6) need real kernel support beyond what the
 tracepoint detectors require — check before enabling either flag:

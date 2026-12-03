@@ -6,6 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -451,5 +454,116 @@ func TestLSMGuard_Consume_EventInsideCurrentSliceIsNotKilled(t *testing.T) {
 	blocker, _ := runConsume(t, raw, 100, constID(200))
 	if got := blocker.count(); got != 0 {
 		t.Fatalf("blocker killed %d process(es) already inside the current slice, want 0", got)
+	}
+}
+
+// publishRecorder collects PublishMode calls from the pollLoop goroutine.
+type publishRecorder struct {
+	mu    sync.Mutex
+	modes []string
+}
+
+func (r *publishRecorder) publish(m string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.modes = append(r.modes, m)
+}
+
+func (r *publishRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.modes)
+}
+
+// modeFailWriter is a fakePolicyWriter whose putMode can be made to fail.
+// Only pollLoop's goroutine calls it, so the embedded fake needs no locking
+// beyond the err toggle.
+type modeFailWriter struct {
+	fakePolicyWriter
+	fail atomic.Bool
+}
+
+func (w *modeFailWriter) putMode(mode uint32) error {
+	if w.fail.Load() {
+		return errors.New("map write failed")
+	}
+	return w.fakePolicyWriter.putMode(mode)
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestPollLoop_PublishesOnlySuccessfulTransitions(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "enforce")
+	rec := &publishRecorder{}
+	g := &LSMGuard{EnforceStatePath: state, PublishMode: rec.publish}
+	pw := &modeFailWriter{}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { g.pollLoop(ctx, pw, time.Millisecond); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	set := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(state, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	set("true")
+	waitFor(t, func() bool { return len(rec.snapshot()) == 1 })
+	set("false")
+	waitFor(t, func() bool { return len(rec.snapshot()) == 2 })
+	if got := rec.snapshot(); !slices.Equal(got, []string{"enforce", "monitor"}) {
+		t.Fatalf("published %v, want [enforce monitor]", got)
+	}
+
+	// A failing putMode must publish nothing, however many polls retry it.
+	pw.fail.Store(true)
+	set("true")
+	time.Sleep(50 * time.Millisecond)
+	if got := rec.snapshot(); len(got) != 2 {
+		t.Fatalf("failed putMode published: %v", got)
+	}
+}
+
+func TestPublishMode_NilIsNoOp(t *testing.T) {
+	(&LSMGuard{}).publish("enforce") // must not panic
+}
+
+func TestReadEnforceOverride_RejectsGroupOrWorldWritable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		perm os.FileMode
+		want bool
+	}{
+		{"0644 honored", 0o644, true},
+		{"0600 honored", 0o600, true},
+		{"0666 ignored", 0o666, false},
+		{"0620 ignored", 0o620, false},
+		{"0602 ignored", 0o602, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "lsm-enforce")
+			if err := os.WriteFile(path, []byte("true\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, tc.perm); err != nil { // umask would mask WriteFile's perm
+				t.Fatal(err)
+			}
+			v, ok := readEnforceOverride(path)
+			if ok != tc.want || (ok && !v) {
+				t.Fatalf("readEnforceOverride = (%v, %v), want ok=%v", v, ok, tc.want)
+			}
+		})
 	}
 }
