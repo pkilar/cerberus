@@ -281,7 +281,7 @@ groups:
 
 1. Register this service with the IdP and note the audience/client identifier it mints into tokens; list it under `audiences`.
 2. Choose `username_claim` (`sub` is stable but opaque; `preferred_username`/`email` are human-readable) and a `groups_claim` your IdP populates.
-3. Pick a `realm` label **distinct from every Kerberos and LDAP realm and every `strip_realms` entry** — a collision would misroute OIDC identities into LDAP or strip their realm, and is warned at startup (`config.oauth.realm_collision`).
+3. Pick a `realm` label **distinct from every Kerberos and LDAP realm and every `strip_realms` entry** — a collision would misroute OIDC identities into LDAP, strip their realm, or make them indistinguishable from a Kerberos principal. Startup refuses a `realm` equal (case-insensitively) to an LDAP backend realm, a `strip_realms` entry, the `@REALM` of a static `members:` entry or the `service_principal` realm. When `self_principal` is enabled but the OIDC `realm` is not in `self_principal.realms`, startup warns (`config.oauth.realm_not_self_eligible`): OIDC users then never get a self principal.
 4. Map IdP groups to Cerberus groups with `oidc_groups:`. A group has exactly one membership source — `oidc_groups` cannot coexist with `members:` or `ldap_groups:`.
 
 **Security notes.**
@@ -324,7 +324,7 @@ OpenSSH dispatches certificate extensions and critical options through a hardcod
 - **Unknown extension** → sshd logs `Certificate extension "<name>" is not supported` at `LogLevel INFO` and **ignores** it. The cert still authenticates.
 - **Unknown critical option** → sshd logs an `error` and **rejects** the certificate.
 
-This is why `permissions:` in a group's `certificate_rules` should only contain names from the recognized extensions list, and `critical_options:` should only contain names from the recognized critical options list. `static_attributes:` is the place for custom metadata — those land in the cert's extensions list and are read by downstream tooling (e.g., `ssh-keygen -L -f cert.pub`), not by sshd's authorization logic.
+This is why `permissions:` in a group's `certificate_rules` should only contain names from the recognized extensions list, and `critical_options:` should only contain names from the recognized critical options list. `static_attributes:` is the place for custom metadata — those land in the cert's extensions list and are read by downstream tooling (e.g., `ssh-keygen -L -f cert.pub`), not by sshd's authorization logic. Config load enforces the split: `force-command`, `source-address` and `verify-required` are refused under `permissions:` and `static_attributes:` (sshd would ignore them there, silently dropping the restriction); the standard extensions (`permit-pty` and friends, `no-touch-required`) are refused under `critical_options:` (sshd rejects a certificate with an unrecognised critical option); `login-as-principal@cerberus` is reserved everywhere (use `login_as_issued: true`); and a key may not appear in both `permissions:` and `static_attributes:`.
 
 #### Recognized by stock OpenSSH
 

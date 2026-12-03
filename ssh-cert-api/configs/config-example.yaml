@@ -182,8 +182,10 @@ observability_http:
 #     "groups") used for authorization: its values are matched against the
 #     per-group `oidc_groups:` bindings, exactly like LDAP `ldap_groups:`.
 #   - `realm` is a SYNTHETIC label for OIDC identities. Pick one that does NOT
-#     collide with any Kerberos/LDAP realm or a strip_realms entry (a collision
-#     is warned at startup) so OIDC identities are never misrouted or stripped.
+#     collide with any Kerberos/LDAP realm, a strip_realms entry or the realm of
+#     a static member (a collision is refused at startup) so OIDC identities are
+#     never misrouted, stripped or confused with a Kerberos principal. List it in
+#     self_principal.realms only if OIDC users should be able to self-issue.
 #   - `algorithms` restricts accepted JWS signing algorithms to an asymmetric
 #     allowlist (default ["RS256"]); `none` and HMAC HS* are rejected to defeat
 #     algorithm-confusion attacks.
