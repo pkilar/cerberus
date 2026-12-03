@@ -38,21 +38,14 @@ var _ Client = (*client)(nil)
 // is bounded by the cache TTL and the upstream signing-request rate, so
 // connection pooling is deliberately out of scope.
 //
-// TEST COVERAGE NOTE: the dial/bind/search round trip in this file and in
-// bind.go is currently exercised only against a live directory — there is no
-// in-tree stub speaking the LDAP wire protocol, so fetchUserGroups,
-// searchWithReconnect, HealthCheck, and the bind methods are not run in CI.
-// The filter-injection defense (SafeUserFilter) and the cache are unit-tested
-// directly; the connection plumbing is not. Analogous to the VSOCK-vs-TCP gap
-// documented in CLAUDE.md, this is a known gap, not an oversight. Closing it
-// would mean introducing a seam over *goldap.Conn so a stub can return canned
-// search results and errors (asserting the escaped filter is what gets sent
-// and that errors propagate fail-closed).
-//
-// The target ordering and selection logic (rfc2782Order, orderedTargets behind
-// a fake resolver, urlTarget, planDial) IS unit-tested in srv_test.go and
-// connect_test.go; only the live dial/StartTLS/bind/search round trip remains
-// out of CI.
+// TEST COVERAGE NOTE: stub_test.go runs an in-process LDAP server over real TCP
+// that answers simple bind and search, so fetchUserGroups and searchWithReconnect
+// (reconnect classification, ambiguous-uid handling, lock/ctx re-checks) are
+// exercised against the real go-ldap client in CI. StartTLS/LDAPS, SASL/GSSAPI
+// bind and HealthCheck still run only against a live directory. The target
+// ordering and selection logic (rfc2782Order, orderedTargets behind a fake
+// resolver, urlTarget, planDial) is unit-tested in srv_test.go and
+// connect_test.go.
 type client struct {
 	backend  config.LDAPBackend
 	bindCred *bindCreds
@@ -108,14 +101,27 @@ func NewClient(backend config.LDAPBackend, keytabPath string, metrics *Metrics) 
 		return nil, err
 	}
 
+	cache := newCache(backend.CacheTTL)
+	cache.fetchTimeout = fetchBudget(backend.Timeout)
 	return &client{
 		backend:  backend,
 		bindCred: bc,
 		tlsBase:  tlsCfg,
 		resolver: net.DefaultResolver,
-		cache:    newCache(backend.CacheTTL),
+		cache:    cache,
 		metrics:  metrics,
 	}, nil
+}
+
+// fetchBudget bounds one shared per-uid fetch. timeout is the per-round-trip
+// bound, and one fetch can spend it on the dial, the bind and the search, then
+// again on the single reconnect retry. Config validation always sets a timeout;
+// the zero fallback only guards a directly constructed backend.
+func fetchBudget(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return defaultFetchTimeout
+	}
+	return 4 * timeout
 }
 
 // UserGroups returns the LDAP group DNs that shortUID belongs to. Cached for
@@ -176,9 +182,15 @@ func (c *client) fetchUserGroups(ctx context.Context, shortUID string) ([]string
 	)
 	// Enforce the cap client-side so a duplicate uid surfaces as 2 parsed
 	// entries (handled below) rather than a server-dependent size-limit error.
+	// With three or more matches it still surfaces as a size-limit error, from
+	// the server (result code 4) or from goldap itself, and is handled as the
+	// same ambiguous-user denial.
 	req.EnforceSizeLimit = true
 	res, err := c.searchWithReconnect(ctx, req)
 	if err != nil {
+		if isSizeLimitExceeded(err) {
+			return nil, c.ambiguousUser(shortUID, err)
+		}
 		slog.Warn("ldap.query.failure",
 			"backend", c.backend.Name,
 			"uid", shortUID,
@@ -194,7 +206,7 @@ func (c *client) fetchUserGroups(ctx context.Context, shortUID string) ([]string
 		// user_filter is supposed to be unique. Multiple matches is a
 		// directory misconfiguration we'd rather surface than silently
 		// pick one.
-		return nil, fmt.Errorf("user_filter matched more than one entry for uid %q; expected exactly one", shortUID)
+		return nil, c.ambiguousUser(shortUID, nil)
 	}
 	groups := res.Entries[0].GetAttributeValues(c.backend.GroupMembershipAttr)
 	// group_count stays for cheap at-a-glance triage; the full DN list is the
@@ -209,6 +221,18 @@ func (c *client) fetchUserGroups(ctx context.Context, shortUID string) ([]string
 		"group_count", len(groups),
 		"groups", groups)
 	return groups, nil
+}
+
+// ambiguousUser logs and builds the denial for a uid that matched more than one
+// directory entry. It is a problem with one user's directory data, not with the
+// connection, so nothing here touches the connection. cause is the size-limit
+// error that revealed it, or nil when two entries were parsed.
+func (c *client) ambiguousUser(shortUID string, cause error) error {
+	slog.Warn("ldap.query.ambiguous_user",
+		"backend", c.backend.Name,
+		"uid", shortUID,
+		"error", cause)
+	return fmt.Errorf("user_filter matched more than one entry for uid %q; expected exactly one", shortUID)
 }
 
 // HealthCheck probes the backend by dialing, binding (if needed), and
@@ -258,13 +282,18 @@ func (c *client) Close() error {
 //
 // goldap v3.4.13 exposes no context-aware dial, so an in-flight round trip is
 // bounded by conn.SetTimeout, not ctx. We do honor an already-cancelled ctx
-// by failing fast before opening a socket.
+// by failing fast before opening a socket, and again once it holds the mutex:
+// the wait for the mutex can be as long as another request's whole round trip,
+// and a request whose caller is gone by then must not query the directory.
 func (c *client) searchWithReconnect(ctx context.Context, req *goldap.SearchRequest) (*goldap.SearchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if err := c.ensureConnLocked(ctx); err != nil {
 		return nil, err
@@ -273,7 +302,7 @@ func (c *client) searchWithReconnect(ctx context.Context, req *goldap.SearchRequ
 	if err == nil {
 		return res, nil
 	}
-	if !isReconnectable(err) {
+	if !isReconnectable(err) && !c.conn.IsClosing() {
 		c.recordQueryError("search")
 		return nil, err
 	}
@@ -454,6 +483,11 @@ func (c *client) ensureConnLocked(ctx context.Context) error {
 	if c.conn != nil && !c.conn.IsClosing() {
 		return nil
 	}
+	// Dialing is the expensive, uncancellable part; do not start it for a
+	// caller that has already gone (this also guards the reconnect retry).
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	targets, err := c.orderedTargets(ctx)
 	if err != nil {
 		return err
@@ -507,13 +541,28 @@ func (c *client) recordQueryError(kind string) {
 
 // isReconnectable returns true for errors that indicate the underlying TCP
 // connection is dead and a retry against a fresh conn might succeed. goldap
-// wraps every transport-level failure (dial error, closed connection, closed
-// response channel, send failure) with result code ErrorNetwork, so that
-// single coded check covers all reconnectable cases; auth failures,
-// search-syntax errors, and server-side denials carry other result codes and
-// are correctly treated as permanent.
+// reports most transport-level failures (dial error, closed connection, closed
+// response channel, send failure, socket timeout) with result code
+// ErrorNetwork, so that coded check covers them; auth failures, search-syntax
+// errors, and server-side denials carry other result codes and are correctly
+// treated as permanent. A server hanging up mid-request is reported without a
+// code, so searchWithReconnect also asks the connection itself (IsClosing).
+//
+// ErrSizeLimitExceeded is the exception to the ErrorNetwork rule: goldap raises
+// it itself, on a perfectly healthy connection, when a search returns more
+// entries than the limit the caller asked to enforce. Redialling for it would
+// cost every request for that uid a reconnect.
 func isReconnectable(err error) bool {
-	return goldap.IsErrorWithCode(err, goldap.ErrorNetwork)
+	return goldap.IsErrorWithCode(err, goldap.ErrorNetwork) && !errors.Is(err, goldap.ErrSizeLimitExceeded)
+}
+
+// isSizeLimitExceeded reports whether err says a search matched more entries
+// than the size limit allows: goldap's own client-side check, or the server's
+// LDAPResultSizeLimitExceeded. For a uid lookup that means the uid is not
+// unique in the directory.
+func isSizeLimitExceeded(err error) bool {
+	return errors.Is(err, goldap.ErrSizeLimitExceeded) ||
+		goldap.IsErrorWithCode(err, goldap.LDAPResultSizeLimitExceeded)
 }
 
 // buildTLSConfig returns the base *tls.Config used for ldaps and starttls

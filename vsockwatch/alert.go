@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Kind distinguishes a vsock-connect anomaly from a "someone is tampering
@@ -60,6 +62,17 @@ type Alert struct {
 	Comm     string `json:"comm,omitempty"`
 	Exe      string `json:"exe,omitempty"`
 	CgroupID uint64 `json:"cgroup_id,omitempty"`
+	// Target is the connect() destination as "cid:port" ("unknown" when the
+	// detector could not read the sockaddr). Part of the dedupe identity: the
+	// same process connecting somewhere else is a different alert.
+	Target string `json:"target,omitempty"`
+
+	// SuppressedRepeats counts identical alerts (same kind, detector, pid, exe
+	// and target) that AsyncShipper's dedupe withheld from the webhook since
+	// the previous delivery of this alert. The local log is never deduped, so
+	// it carries every copy itself. Zero (and omitted) when nothing was
+	// suppressed.
+	SuppressedRepeats int `json:"suppressed_repeats,omitempty"`
 
 	// LSMMode and LSMDenied are set only on a KindVSockLSMBlock alert:
 	// LSMMode is "monitor" or "enforce" (which mode the gate was running in
@@ -85,7 +98,16 @@ func NewAnomalyAlert(ev Event, cls Classification) Alert {
 		Comm:     ev.Comm,
 		Exe:      ev.Exe,
 		CgroupID: ev.CgroupID,
+		Target:   targetString(ev),
 	}
+}
+
+// targetString renders ev's destination for Alert.Target.
+func targetString(ev Event) string {
+	if ev.AddrUnreadable {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d:%d", ev.Addr.CID, ev.Addr.Port)
 }
 
 // NewLSMBlockAlert builds an Alert for a cgroup-mismatch event from the
@@ -109,6 +131,7 @@ func NewLSMBlockAlert(ev Event, cls Classification, mode string, denied bool) Al
 		Comm:      ev.Comm,
 		Exe:       ev.Exe,
 		CgroupID:  ev.CgroupID,
+		Target:    targetString(ev),
 		LSMMode:   mode,
 		LSMDenied: denied,
 	}
@@ -267,7 +290,7 @@ func (w WebhookShipper) Ship(ctx context.Context, a Alert) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("vsockwatch: build webhook request: %w", err)
+		return fmt.Errorf("vsockwatch: build webhook request: %w", redactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -277,13 +300,51 @@ func (w WebhookShipper) Ship(ctx context.Context, a Alert) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("vsockwatch: webhook delivery failed: %w", err)
+		return fmt.Errorf("vsockwatch: webhook delivery failed: %w", redactURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("vsockwatch: webhook returned status %d", resp.StatusCode)
+		return &webhookStatusError{Code: resp.StatusCode}
 	}
 	return nil
+}
+
+// webhookStatusError is a non-2xx webhook response. It reports itself
+// Permanent for a 4xx other than 408 (timeout) and 429 (rate limited): those
+// mean the receiver rejected this request (bad or revoked URL, malformed
+// payload), which repeating cannot fix. 5xx, 408 and 429 are transient.
+type webhookStatusError struct{ Code int }
+
+func (e *webhookStatusError) Error() string {
+	return fmt.Sprintf("vsockwatch: webhook returned status %d", e.Code)
+}
+
+func (e *webhookStatusError) Permanent() bool {
+	return e.Code >= 400 && e.Code < 500 && e.Code != http.StatusRequestTimeout && e.Code != http.StatusTooManyRequests
+}
+
+// redactURLError strips the secret-bearing parts of a webhook URL out of err.
+// Slack and Teams webhook URLs carry their token in the path, and a *url.Error
+// (what http.Client.Do and http.NewRequest return) prints its full URL, path
+// and query included -- straight into the logs. Only scheme://host survives,
+// which is enough to diagnose a connectivity failure. The wrapped cause is
+// kept (a dial or TLS error names a host:port, not the URL path).
+func redactURLError(err error) error {
+	ue, ok := errors.AsType[*url.Error](err)
+	if !ok {
+		return err
+	}
+	return &url.Error{Op: ue.Op, URL: redactedURL(ue.URL), Err: ue.Err}
+}
+
+// redactedURL reduces raw to scheme://host, or a fixed placeholder when it
+// does not parse into one.
+func redactedURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted>"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // isSlackWebhookURL reports whether rawURL's host is Slack's Incoming
@@ -312,7 +373,7 @@ type slackWebhookPayload struct {
 func slackPayload(a Alert) slackWebhookPayload {
 	var b strings.Builder
 	fmt.Fprintf(&b, ":rotating_light: *%s* — `%s`\n", strings.ToUpper(a.Severity), a.Kind)
-	fmt.Fprintf(&b, "*Reason:* %s\n", slackEscape(a.Reason))
+	fmt.Fprintf(&b, "*Reason:* `%s`\n", slackEscape(a.Reason))
 	if a.Detector != "" {
 		fmt.Fprintf(&b, "*Detector:* %s\n", a.Detector)
 	}
@@ -328,6 +389,12 @@ func slackPayload(a Alert) slackWebhookPayload {
 	if a.CgroupID != 0 {
 		fmt.Fprintf(&b, "*Cgroup ID:* %d\n", a.CgroupID)
 	}
+	if a.Target != "" {
+		fmt.Fprintf(&b, "*Target:* `%s`\n", slackEscape(a.Target))
+	}
+	if a.SuppressedRepeats > 0 {
+		fmt.Fprintf(&b, "*Suppressed repeats:* %d identical alerts withheld since the last one\n", a.SuppressedRepeats)
+	}
 	if a.LSMMode != "" {
 		fmt.Fprintf(&b, "*LSM mode:* %s  *Denied:* %t\n", a.LSMMode, a.LSMDenied)
 	}
@@ -335,11 +402,53 @@ func slackPayload(a Alert) slackWebhookPayload {
 	return slackWebhookPayload{Text: b.String()}
 }
 
-// slackEscape applies Slack's required mrkdwn escaping
-// (https://api.slack.com/reference/surfaces/formatting#escaping) so
-// untrusted text can't break the message structure or be mistaken for
-// Slack markup.
+// slackEscape renders untrusted text (an exe path, TASK_COMM, or a reason that
+// embeds them) safe to place inside a Slack code span. Slack's required
+// mrkdwn escaping (https://api.slack.com/reference/surfaces/formatting#escaping)
+// covers &, < and >, which also defuses <!channel>, <@user> and <url|label>.
+// Beyond that, every field here is attacker-chosen -- any byte sequence is a
+// legal filename -- so it must also be unable to:
+//
+//   - end the code span: a backtick is replaced by the visible text \x60
+//     (Slack has no escape for a backtick inside a code span);
+//   - start a new line or forge a field: newlines and every other control
+//     character, plus Unicode line/paragraph separators and format characters
+//     (bidi overrides, zero-width), become visible \n, \r, \xNN or \uNNNN
+//     escapes, so the text stays inspectable instead of vanishing;
+//   - pass invalid UTF-8 through, which clients render unpredictably.
+//
+// The exact bytes remain in the local log and the generic webhook JSON; this
+// is display-only escaping, so it is lossy by design in the Slack text.
 func slackEscape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
-	return r.Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+		case r == '&':
+			b.WriteString("&amp;")
+		case r == '<':
+			b.WriteString("&lt;")
+		case r == '>':
+			b.WriteString("&gt;")
+		case r == '`':
+			b.WriteString(`\x60`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x80 && unicode.IsControl(r):
+			fmt.Fprintf(&b, "\\x%02x", r)
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029':
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
 }

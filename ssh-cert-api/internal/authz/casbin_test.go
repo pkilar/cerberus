@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/config"
@@ -1820,5 +1821,55 @@ func TestAuthorizeAll_SelfTargetExpandsToUID(t *testing.T) {
 	}
 	if !slices.Equal(res.GrantedPrincipals, []string{"deploy"}) {
 		t.Fatalf("ineligible expansion = %v, want [deploy] ($self contributes nothing)", res.GrantedPrincipals)
+	}
+}
+
+// Casbin keys a policy rule by joining its fields with ",", so group "a" with
+// principal "b,c" and group "a,b" with principal "c" are the same rule. The
+// second AddPolicy reports (false, nil): no error, and the rule is simply not
+// there. Config validation now refuses such names, but the authorizer is also
+// built from programmatic configs, and a silently missing rule must be a load
+// error rather than a quiet deny.
+func TestNewCasbinAuthorizer_RuleNotAddedIsLoadError(t *testing.T) {
+	t.Parallel()
+	rules := func(principal string) config.CertificateRules {
+		return config.CertificateRules{Validity: "1h", AllowedPrincipals: config.PlainPrincipals(principal)}
+	}
+	cfg := newTestConfig(map[string]config.Group{
+		"a":   {Members: []string{"alice@REALM.COM"}, CertificateRules: rules("b,c")},
+		"a,b": {Members: []string{"bob@REALM.COM"}, CertificateRules: rules("c")},
+	})
+	_, err := NewCasbinAuthorizer(cfg, nil)
+	if err == nil {
+		t.Fatal("a policy rule that Casbin did not add must fail the load")
+	}
+	for _, part := range []string{"a,b", `"c"`, "not added"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("error %q must name %q", err, part)
+		}
+	}
+}
+
+// The same requested name listed twice with the same target is legal config
+// (Validate tolerates an exact duplicate), and Casbin answers the second add
+// with false. That is a duplicate, not a lost rule, and must keep loading.
+func TestNewCasbinAuthorizer_DuplicateRequestedNameStillLoads(t *testing.T) {
+	t.Parallel()
+	cfg := newTestConfig(map[string]config.Group{
+		"ops": {
+			Members: []string{"alice@REALM.COM"},
+			CertificateRules: config.CertificateRules{
+				Validity:          "1h",
+				AllowedPrincipals: config.PrincipalRules{{Requested: "root", Issued: "root"}, {Requested: "root", Issued: "root"}},
+			},
+		},
+	})
+	a, err := NewCasbinAuthorizer(cfg, nil)
+	if err != nil {
+		t.Fatalf("an exact duplicate entry must load: %v", err)
+	}
+	res, err := a.Authorize(t.Context(), "alice@REALM.COM", []string{"root"})
+	if err != nil || !res.Allowed {
+		t.Fatalf("authorize after duplicate: allowed=%v err=%v", res != nil && res.Allowed, err)
 	}
 }

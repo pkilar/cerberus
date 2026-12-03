@@ -105,7 +105,7 @@ This is a minimal, secure service that runs inside the AWS Nitro Enclave.
 - **Configuration**:
   - **Environment Variables**:
     - `CA_KEY_FILE_PATH`: Path to the encrypted CA key file (default: `/app/ca_key.enc`)
-    - `CA_PUBLIC_KEY_PATH`: Path to the CA public key used to pin the decrypted CA key's identity (default: `/app/ca_key.pub`, baked into the EIF). Active by default in packaged builds; the enclave code treats it as opt-in — if unset, it logs `loadkey.ca_pubkey.unpinned` at WARN and proceeds.
+    - `CA_PUBLIC_KEY_PATH`: Path to the CA public key used to pin the decrypted CA key's identity (default: `/app/ca_key.pub`, baked into the EIF). Active by default in packaged builds; the enclave code treats it as opt-in — if unset, it logs `loadkey.ca_pubkey.unpinned` at WARN and proceeds. Set but empty is refused rather than read as unset.
     - `AWS_REGION`: AWS region for the signer's **dev-mode** direct KMS `Decrypt` — used only when `/dev/nsm` is absent; in production the host performs the attested decrypt and the enclave makes no KMS call (default: `us-east-1`)
     - `REQUIRE_ATTESTATION`: If `true` (default when `/dev/nsm` is present), the enclave refuses to complete key loading unless the `BeginKeyLoad` handshake includes a valid NSM attestation document, ensuring the host's KMS `Decrypt` call is bound to the enclave's identity. Set to `false` only for local development without a Nitro device. Accepts `true/1/yes` or `false/0/no` (case-insensitive); leave it **unset** to auto-detect `/dev/nsm`. An unrecognized or empty value is rejected at startup so the setting fails closed.
     - `LOG_FORMAT`: `json` for structured slog JSON; anything else (default) emits text

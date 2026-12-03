@@ -188,9 +188,16 @@ func run() int {
 		return 2
 	}
 
+	// shippers is the synchronous, both-channels-at-once path used by the
+	// final fatal-shutdown alert and the detector-stopped reports.
 	shippers := vsockwatch.Shippers{vsockwatch.LogShipper{}}
+	// remote stays a nil interface when no webhook is configured: the async
+	// shipper then writes only the local log copy.
+	var remote vsockwatch.Shipper
 	if *webhookURL != "" {
-		shippers = append(shippers, vsockwatch.WebhookShipper{URL: *webhookURL, Format: format})
+		webhook := vsockwatch.WebhookShipper{URL: *webhookURL, Format: format}
+		shippers = append(shippers, webhook)
+		remote = webhook
 	}
 
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -246,7 +253,14 @@ func run() int {
 	// degrades to "alerts silently pile up and get individually logged as
 	// dropped," not a fully silent failure -- but there is no equivalent of
 	// "all detectors down" for "delivery is down" today.
-	asyncShipper := vsockwatch.NewAsyncShipper(shippers, 0)
+	// The local log copy is written synchronously inside Ship (WithLocal), so a
+	// slow, failing or full webhook queue can never lose the local record; the
+	// webhook alone is queued, retried with jittered backoff, and deduplicated
+	// so a flood of identical alerts cannot bury a distinct one.
+	asyncShipper := vsockwatch.NewAsyncShipper(remote, 0,
+		vsockwatch.WithLocal(vsockwatch.LogShipper{}),
+		vsockwatch.WithRetry(vsockwatch.DefaultRetryPolicy),
+		vsockwatch.WithDedupe(vsockwatch.DefaultDedupeWindow))
 	var shipperWG sync.WaitGroup
 	shipperWG.Go(func() {
 		defer recoverDetector("shipper", nil)

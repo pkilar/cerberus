@@ -195,11 +195,17 @@ func parseCASigner(ctx context.Context, plaintextKey []byte) (ssh.Signer, error)
 // by PCR0), so a host cannot tamper with it. When unset it warns and proceeds —
 // the pin is opt-in defense-in-depth on top of the KMS key policy.
 func verifyPinnedCAPublicKey(ctx context.Context, signer ssh.Signer) error {
-	path := os.Getenv("CA_PUBLIC_KEY_PATH")
-	if path == "" {
+	path, set := os.LookupEnv("CA_PUBLIC_KEY_PATH")
+	if !set {
 		slog.WarnContext(ctx, "loadkey.ca_pubkey.unpinned",
 			"detail", "CA_PUBLIC_KEY_PATH not set; loaded CA key is not verified against a pinned public key")
 		return nil
+	}
+	// Only a variable that is absent opts out. A blank one is a broken
+	// configuration (e.g. an ENV whose path expanded to nothing), and reading it
+	// as "unset" would silently drop the check the image was built to enforce.
+	if strings.TrimSpace(path) == "" {
+		return errors.New("CA_PUBLIC_KEY_PATH is set but empty; set it to the pinned CA public key or unset it to opt out")
 	}
 	// #nosec G304,G703 -- path is operator-supplied configuration, not untrusted input.
 	pinnedBytes, err := os.ReadFile(path)

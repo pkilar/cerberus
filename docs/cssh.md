@@ -102,6 +102,12 @@ The cached token file holds the access token and (if issued) a long-lived
 refresh token — protect it like any credential. Delete it to force a fresh
 browser login: `rm ~/.cache/cerberus/oidc-token.json`.
 
+Bearer tokens, refresh tokens, device codes and the client secret are never
+passed to `curl` or `jq` as command-line arguments, where any local user could
+read them from `/proc/<pid>/cmdline` while the command runs. `cssh` hands them
+to `curl` as a config read from a pipe (`curl -K -`), and they are not written to
+temporary files.
+
 ---
 
 ## Usage
@@ -244,8 +250,9 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 ## Behavior
 
 - **Key auto-generation.** If **neither** half of the key exists, `cssh`
-  generates a passphraseless ed25519 keypair at the target path (creating
-  `~/.ssh` as `0700`, the key as `0600`) before signing. A half-present key (one
+  generates a passphraseless ed25519 keypair at the target path (the key is
+  `0600`; a missing key directory is created as `0700`, but an existing
+  directory keeps its mode) before signing. A half-present key (one
   file missing) is left untouched and surfaces as an error rather than being
   clobbered. Disable with `CSSH_AUTOGEN=0` to require a pre-existing key.
 - **Cache.** A signed cert is reused only when it still covers the request:

@@ -28,6 +28,7 @@ var _ Authenticator = (*OIDCAuthenticator)(nil)
 // oidc_groups bindings).
 type OIDCAuthenticator struct {
 	verifier      *oidc.IDTokenVerifier
+	keySet        *jwksKeySet
 	audiences     []string
 	usernameClaim string
 	groupsClaim   string
@@ -44,19 +45,37 @@ type OIDCAuthenticator struct {
 // mirroring the LDAP initial-bind probe.
 func NewOIDCAuthenticator(ctx context.Context, cfg config.OAuthConfig) (*OIDCAuthenticator, error) {
 	httpClient := &http.Client{Timeout: cfg.HTTPTimeout}
-	// go-oidc reads its HTTP client from the context. The remote key set that
-	// backs the verifier captures the context passed to VerifierContext (not the
-	// per-request Verify context) for JWKS fetches, so both discovery and later
-	// key-rotation refreshes go through this bounded client. Verifier() alone
-	// would fall back to http.DefaultClient (no timeout).
+	// go-oidc reads its HTTP client from the context, so discovery uses this
+	// bounded client rather than http.DefaultClient (no timeout). The JWKS
+	// fetches in jwksKeySet take the client directly.
 	clientCtx := oidc.ClientContext(ctx, httpClient)
 
 	provider, err := oidc.NewProvider(clientCtx, cfg.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("oidc discovery for issuer %q failed: %w", cfg.Issuer, err)
 	}
+	var discovered struct {
+		JWKSURI string `json:"jwks_uri"`
+	}
+	if err := provider.Claims(&discovered); err != nil {
+		return nil, fmt.Errorf("oidc discovery for issuer %q: reading jwks_uri: %w", cfg.Issuer, err)
+	}
+	if discovered.JWKSURI == "" {
+		return nil, fmt.Errorf("oidc discovery for issuer %q returned no jwks_uri", cfg.Issuer)
+	}
 
-	verifier := provider.VerifierContext(clientCtx, &oidc.Config{
+	// go-oidc's default RemoteKeySet refetches the JWKS on every token that no
+	// cached key verifies; jwksKeySet bounds that to one fetch per cooldown.
+	algs := cfg.Algorithms
+	if len(algs) == 0 {
+		algs = []string{"RS256"} // go-oidc's own default when none are configured
+	}
+	keySet, err := newJWKSKeySet(clientCtx, discovered.JWKSURI, httpClient, algs)
+	if err != nil {
+		return nil, fmt.Errorf("oidc issuer %q: %w", cfg.Issuer, err)
+	}
+
+	verifier := oidc.NewVerifier(cfg.Issuer, keySet, &oidc.Config{
 		// We validate the audience ourselves against the configured set (an IdP
 		// may mint multiple audiences), so skip go-oidc's single-clientID check.
 		SkipClientIDCheck: true,
@@ -68,11 +87,12 @@ func NewOIDCAuthenticator(ctx context.Context, cfg config.OAuthConfig) (*OIDCAut
 		// HMAC HS* is rejected before signature verification, so the issuer's
 		// public keys can never be abused as an HMAC secret. Config validation
 		// guarantees these entries are asymmetric.
-		SupportedSigningAlgs: cfg.Algorithms,
+		SupportedSigningAlgs: algs,
 	})
 
 	return &OIDCAuthenticator{
 		verifier:      verifier,
+		keySet:        keySet,
 		audiences:     slices.Clone(cfg.Audiences),
 		usernameClaim: cfg.UsernameClaim,
 		groupsClaim:   cfg.GroupsClaim,

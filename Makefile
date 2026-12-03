@@ -98,6 +98,10 @@ test-cssh:
 	fi
 	bash tests/cssh_renewal_bridge_test.sh
 	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_renewal_bridge_test.sh; fi
+	bash tests/cssh_secrets_argv_test.sh
+	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_secrets_argv_test.sh; fi
+	bash tests/cssh_argparse_test.sh
+	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_argparse_test.sh; fi
 
 # Run tests with coverage
 test-coverage:
