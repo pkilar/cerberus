@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1312,6 +1313,134 @@ func TestValidate_LDAPSRV(t *testing.T) {
 				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestValidate_LDAPURLScheme(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		wantErr string // "" means valid
+	}{
+		{"ldaps", "ldaps://ad.corp.example:636", ""},
+		{"ldap", "ldap://ad.corp.example:389", ""},
+		// url.Parse lowercases the scheme, so an uppercase scheme parses
+		// cleanly; it must be refused so no layer can disagree about TLS.
+		{"uppercase LDAPS", "LDAPS://ad.corp.example:636", "scheme"},
+		{"mixed case Ldaps", "Ldaps://ad.corp.example:636", "scheme"},
+		{"uppercase LDAP", "LDAP://ad.corp.example:389", "scheme"},
+		{"http", "http://ad.corp.example", "scheme"},
+		{"ldapi", "ldapi:///var/run/ldapi", "scheme"},
+		{"no scheme", "ad.corp.example:636", "scheme"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := validLDAPConfig()
+			c.LDAP[0].URL = tt.url
+			err := c.validateLDAP()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_RejectsUppercaseLDAPScheme(t *testing.T) {
+	const ldapBlock = `ldap:
+  - name: corp
+    realms: [CORP.EXAMPLE.COM]
+    url: %s
+    user_base_dn: "DC=corp,DC=example"
+    user_filter: "(uid=%%s)"
+    bind:
+      method: anonymous
+`
+	good := strictBase + fmt.Sprintf(ldapBlock, "ldaps://ad.corp.example:636")
+	if _, err := LoadConfig(writeConfigFile(t, good)); err != nil {
+		t.Fatalf("baseline must load: %v", err)
+	}
+	bad := strictBase + fmt.Sprintf(ldapBlock, "LDAPS://ad.corp.example:636")
+	_, err := LoadConfig(writeConfigFile(t, bad))
+	if err == nil || !strings.Contains(err.Error(), "scheme") {
+		t.Fatalf("want a scheme error for LDAPS://, got %v", err)
+	}
+}
+
+func TestValidate_LDAPSRVAllowedTargetDomains(t *testing.T) {
+	tests := []struct {
+		name    string
+		domains []string
+		wantErr string // "" means valid
+	}{
+		{"unset", nil, ""},
+		{"one domain", []string{"dirs.example.net"}, ""},
+		{"several, trailing dot", []string{"dirs.example.net", "corp.example.com."}, ""},
+		{"empty entry", []string{""}, "allowed_target_domains"},
+		{"whitespace", []string{"dirs .example.net"}, "whitespace"},
+		{"leading space", []string{" dirs.example.net"}, "whitespace"},
+		{"url", []string{"ldap://dirs.example.net"}, "bare domain"},
+		{"underscore", []string{"_msdcs.example.net"}, "must not start with '_'"},
+		{"wildcard", []string{"*.example.net"}, "wildcard"},
+		{"leading dot", []string{".example.net"}, "allowed_target_domains"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := validSRVBackendForTest()
+			b.SRV.AllowedTargetDomains = tt.domains
+			c := &Config{LDAP: []LDAPBackend{b}}
+			err := c.validateLDAP()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestWarnings_LDAPSRVSystemRoots(t *testing.T) {
+	warnFor := func(mode, caFile string) []Warning {
+		b := validSRVBackendForTest()
+		b.TLSMode = mode
+		b.TLS.CAFile = caFile
+		c := &Config{LDAP: []LDAPBackend{b}}
+		var out []Warning
+		for _, w := range c.Warnings() {
+			if w.Kind == WarnLDAPSRVSystemRoots {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	for _, mode := range []string{LDAPTLSModeLDAPS, LDAPTLSModeStartTLS} {
+		got := warnFor(mode, "")
+		if len(got) != 1 || got[0].Backend != "corp" || !strings.Contains(got[0].Detail, "ca_file") {
+			t.Errorf("tls_mode %s without ca_file: want one warning naming ca_file, got %+v", mode, got)
+		}
+		if got := warnFor(mode, "/etc/cerberus/ldap-ca.pem"); len(got) != 0 {
+			t.Errorf("tls_mode %s with ca_file: want no warning, got %+v", mode, got)
+		}
+	}
+	// No TLS at all: the plaintext warning already covers it.
+	if got := warnFor(LDAPTLSModeNone, ""); len(got) != 0 {
+		t.Errorf("tls_mode none: want no system-roots warning, got %+v", got)
+	}
+	// A url backend names its host explicitly; DNS does not pick it.
+	c := validLDAPConfig()
+	for _, w := range c.Warnings() {
+		if w.Kind == WarnLDAPSRVSystemRoots {
+			t.Errorf("url backend must not raise the srv warning: %+v", w)
+		}
 	}
 }
 

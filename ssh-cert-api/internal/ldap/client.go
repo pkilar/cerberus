@@ -95,6 +95,14 @@ func NewClient(backend config.LDAPBackend, keytabPath string, metrics *Metrics) 
 		return nil, err
 	}
 
+	if backend.SRV == nil {
+		// Config validation already requires ldap/ldaps; checking again here keeps a
+		// directly constructed backend from silently falling into plaintext mode.
+		if _, err := urlTarget(backend.URL); err != nil {
+			return nil, err
+		}
+	}
+
 	tlsCfg, err := buildTLSConfig(backend)
 	if err != nil {
 		return nil, err
@@ -289,7 +297,9 @@ func effectiveTLSMode(b config.LDAPBackend) string {
 	if b.SRV != nil {
 		return b.TLSMode
 	}
-	if strings.HasPrefix(b.URL, "ldaps://") {
+	// url.Parse lowercases the scheme, so this follows the same reading urlTarget
+	// uses; a raw-string prefix test would treat LDAPS:// as plaintext.
+	if u, err := url.Parse(b.URL); err == nil && u.Scheme == "ldaps" {
 		return config.LDAPTLSModeLDAPS
 	}
 	return config.LDAPTLSModeNone
@@ -301,6 +311,9 @@ func urlTarget(rawURL string) (target, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return target{}, fmt.Errorf("parse ldap url %q: %w", rawURL, err)
+	}
+	if u.Scheme != "ldap" && u.Scheme != "ldaps" {
+		return target{}, fmt.Errorf("ldap url %q: unsupported scheme %q (want ldap or ldaps)", rawURL, u.Scheme)
 	}
 	host := u.Hostname()
 	if host == "" {
@@ -358,9 +371,22 @@ func (c *client) srvRecordsCached(ctx context.Context) ([]*net.SRV, error) {
 		c.recordQueryError("srv")
 		return nil, fmt.Errorf("ldap srv lookup %s: %w", c.backend.Name, err)
 	}
-	c.srvRecords = recs
+	// Only targets inside the allowed domains survive; a fully rejected answer is
+	// cached like any other so a forged answer is not re-fetched on every dial,
+	// and orderedTargets then fails closed with "no usable targets".
+	c.srvRecords = filterSRVRecords(c.backend.Name, recs, srvAllowedDomains(s))
 	c.srvExpires = time.Now().Add(s.CacheTTL)
-	return recs, nil
+	return c.srvRecords, nil
+}
+
+// srvAllowedDomains returns the domains an SRV target must sit under:
+// allowed_target_domains when set (it replaces the default), otherwise the
+// configured srv.domain.
+func srvAllowedDomains(s *config.LDAPSRV) []string {
+	if len(s.AllowedTargetDomains) > 0 {
+		return s.AllowedTargetDomains
+	}
+	return []string{s.Domain}
 }
 
 // dialPlan captures how to dial a target without performing any I/O, so the
