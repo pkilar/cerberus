@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Kind distinguishes a vsock-connect anomaly from a "someone is tampering
@@ -336,7 +338,7 @@ type slackWebhookPayload struct {
 func slackPayload(a Alert) slackWebhookPayload {
 	var b strings.Builder
 	fmt.Fprintf(&b, ":rotating_light: *%s* — `%s`\n", strings.ToUpper(a.Severity), a.Kind)
-	fmt.Fprintf(&b, "*Reason:* %s\n", slackEscape(a.Reason))
+	fmt.Fprintf(&b, "*Reason:* `%s`\n", slackEscape(a.Reason))
 	if a.Detector != "" {
 		fmt.Fprintf(&b, "*Detector:* %s\n", a.Detector)
 	}
@@ -359,11 +361,53 @@ func slackPayload(a Alert) slackWebhookPayload {
 	return slackWebhookPayload{Text: b.String()}
 }
 
-// slackEscape applies Slack's required mrkdwn escaping
-// (https://api.slack.com/reference/surfaces/formatting#escaping) so
-// untrusted text can't break the message structure or be mistaken for
-// Slack markup.
+// slackEscape renders untrusted text (an exe path, TASK_COMM, or a reason that
+// embeds them) safe to place inside a Slack code span. Slack's required
+// mrkdwn escaping (https://api.slack.com/reference/surfaces/formatting#escaping)
+// covers &, < and >, which also defuses <!channel>, <@user> and <url|label>.
+// Beyond that, every field here is attacker-chosen -- any byte sequence is a
+// legal filename -- so it must also be unable to:
+//
+//   - end the code span: a backtick is replaced by the visible text \x60
+//     (Slack has no escape for a backtick inside a code span);
+//   - start a new line or forge a field: newlines and every other control
+//     character, plus Unicode line/paragraph separators and format characters
+//     (bidi overrides, zero-width), become visible \n, \r, \xNN or \uNNNN
+//     escapes, so the text stays inspectable instead of vanishing;
+//   - pass invalid UTF-8 through, which clients render unpredictably.
+//
+// The exact bytes remain in the local log and the generic webhook JSON; this
+// is display-only escaping, so it is lossy by design in the Slack text.
 func slackEscape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
-	return r.Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+		case r == '&':
+			b.WriteString("&amp;")
+		case r == '<':
+			b.WriteString("&lt;")
+		case r == '>':
+			b.WriteString("&gt;")
+		case r == '`':
+			b.WriteString(`\x60`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x80 && unicode.IsControl(r):
+			fmt.Fprintf(&b, "\\x%02x", r)
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029':
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
 }

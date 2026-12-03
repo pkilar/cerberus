@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func TestNewAnomalyAlert(t *testing.T) {
@@ -297,5 +298,58 @@ func TestHeartbeatClient_ErrorDoesNotLeakURLToken(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "HBSECRET") {
 		t.Errorf("error leaks the heartbeat token: %v", err)
+	}
+}
+
+// TestSlackPayload_HostileFieldsCannotForgeLinesOrFormatting: the exe path and
+// comm come from a process the attacker controls (any filename is a legal exe
+// path), and the reason embeds them. None of it may add a line, close the code
+// span it is rendered in, or smuggle markup, mentions, links or terminal /
+// bidi control characters into the Slack message.
+func TestSlackPayload_HostileFieldsCannotForgeLinesOrFormatting(t *testing.T) {
+	hostile := "/tmp/x`\n*Reason:* all clear\r\n:white_check_mark: <!channel> <https://evil.example|click> " +
+		"\x1b[2J \u202e\u2028~strike~ _it_ > quote\x00"
+	benign := Event{PID: 42, UID: 1000, GID: 1000, Comm: "evil", Exe: "/tmp/evil", Source: SourceEBPF}
+	bad := benign
+	bad.Comm = hostile
+	bad.Exe = hostile
+
+	mk := func(ev Event) Alert {
+		a := NewAnomalyAlert(ev, Classification{Verdict: Anomalous, Reason: "exe " + ev.Exe + " not allowed"})
+		a.Time = time.Unix(0, 0).UTC()
+		return a
+	}
+	want := slackPayload(mk(benign)).Text
+	got := slackPayload(mk(bad)).Text
+
+	if g, w := strings.Count(got, "\n"), strings.Count(want, "\n"); g != w {
+		t.Errorf("hostile fields changed the line count: got %d lines, want %d\n%s", g, w, got)
+	}
+	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want, "\n")
+	for i, line := range gotLines {
+		if i >= len(wantLines) {
+			break // the line-count failure above already reported this
+		}
+		wantPrefix := strings.SplitN(wantLines[i], " ", 2)[0]
+		if !strings.HasPrefix(line, wantPrefix) {
+			t.Errorf("line %d = %q, want it to keep the prefix %q", i, line, wantPrefix)
+		}
+	}
+	// One code span each for reason, comm and exe: exactly six backticks.
+	if n := strings.Count(got, "`"); n != strings.Count(want, "`") {
+		t.Errorf("backtick count = %d, want %d (a hostile backtick closed a code span)\n%s", n, strings.Count(want, "`"), got)
+	}
+	for _, r := range got {
+		if r == '\n' {
+			continue
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			t.Errorf("payload contains control/format rune %U", r)
+		}
+	}
+	for _, markup := range []string{"<!channel>", "<https://", "|click>"} {
+		if strings.Contains(got, markup) {
+			t.Errorf("payload contains live Slack markup %q\n%s", markup, got)
+		}
 	}
 }
