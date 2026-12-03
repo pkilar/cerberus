@@ -38,21 +38,14 @@ var _ Client = (*client)(nil)
 // is bounded by the cache TTL and the upstream signing-request rate, so
 // connection pooling is deliberately out of scope.
 //
-// TEST COVERAGE NOTE: the dial/bind/search round trip in this file and in
-// bind.go is currently exercised only against a live directory — there is no
-// in-tree stub speaking the LDAP wire protocol, so fetchUserGroups,
-// searchWithReconnect, HealthCheck, and the bind methods are not run in CI.
-// The filter-injection defense (SafeUserFilter) and the cache are unit-tested
-// directly; the connection plumbing is not. Analogous to the VSOCK-vs-TCP gap
-// documented in CLAUDE.md, this is a known gap, not an oversight. Closing it
-// would mean introducing a seam over *goldap.Conn so a stub can return canned
-// search results and errors (asserting the escaped filter is what gets sent
-// and that errors propagate fail-closed).
-//
-// The target ordering and selection logic (rfc2782Order, orderedTargets behind
-// a fake resolver, urlTarget, planDial) IS unit-tested in srv_test.go and
-// connect_test.go; only the live dial/StartTLS/bind/search round trip remains
-// out of CI.
+// TEST COVERAGE NOTE: stub_test.go runs an in-process LDAP server over real TCP
+// that answers simple bind and search, so fetchUserGroups and searchWithReconnect
+// (reconnect classification, ambiguous-uid handling, lock/ctx re-checks) are
+// exercised against the real go-ldap client in CI. StartTLS/LDAPS, SASL/GSSAPI
+// bind and HealthCheck still run only against a live directory. The target
+// ordering and selection logic (rfc2782Order, orderedTargets behind a fake
+// resolver, urlTarget, planDial) is unit-tested in srv_test.go and
+// connect_test.go.
 type client struct {
 	backend  config.LDAPBackend
 	bindCred *bindCreds
