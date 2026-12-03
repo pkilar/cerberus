@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pkilar/cerberus/logging"
 
@@ -126,7 +127,7 @@ func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*Authentic
 		return nil, err
 	}
 
-	valid, creds, err := service.VerifyAPREQ(apReq, k.settings)
+	valid, _, err := service.VerifyAPREQ(apReq, k.settings)
 	if err != nil {
 		return nil, fmt.Errorf("AP-REQ verification failed: %w", err)
 	}
@@ -137,12 +138,30 @@ func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*Authentic
 		return nil, errors.New("AP-REQ verification failed: token rejected")
 	}
 
+	// The identity must come from the ticket, never from the authenticator.
+	// The ticket is encrypted under the service key and so was issued by the
+	// KDC; the authenticator is built and encrypted by the client itself (with
+	// the ticket's session key), so every field in it is client-chosen. gokrb5's
+	// VerifyAPREQ cross-checks only the authenticator's cname against the
+	// ticket's and never its crealm, and the credentials it returns are built
+	// from the authenticator — a client holding any valid ticket could therefore
+	// pick its own realm and steer members: matching, LDAP routing, strip_realms,
+	// self_principal.realms, the cert KeyID and the rate-limit key.
+	ticket := apReq.Ticket.DecryptedEncPart
+	if apReq.Authenticator.CRealm != ticket.CRealm {
+		slog.Warn("auth.kerberos.realm_mismatch",
+			"ticket_realm", truncateForLog(ticket.CRealm),
+			"authenticator_realm", truncateForLog(apReq.Authenticator.CRealm),
+			"remote_addr", r.RemoteAddr)
+		return nil, errors.New("AP-REQ verification failed: authenticator realm does not match ticket realm")
+	}
+
 	// Require a non-empty realm. Falling back to an empty realm silently
 	// produces a "user@" key string that won't match any group in config.yaml
 	// and would just deny access without a clear reason — fail loudly here
 	// so the cause is in the auth log.
-	username := creds.CName().PrincipalNameString()
-	realm := creds.Realm()
+	username := ticket.CName.PrincipalNameString()
+	realm := ticket.CRealm
 	if realm == "" {
 		return nil, fmt.Errorf("kerberos credential has no realm")
 	}
@@ -154,6 +173,23 @@ func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*Authentic
 		Realm:    realm,
 		Method:   "kerberos",
 	}, nil
+}
+
+// maxLoggedRealmBytes caps how much of a client-supplied realm string reaches
+// the log: the field is attacker-controlled and can be hundreds of KB.
+const maxLoggedRealmBytes = 256
+
+// truncateForLog bounds s to maxLoggedRealmBytes, cutting on a rune boundary
+// so the result stays valid UTF-8, and marks the cut.
+func truncateForLog(s string) string {
+	if len(s) <= maxLoggedRealmBytes {
+		return s
+	}
+	cut := maxLoggedRealmBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...(truncated)"
 }
 
 // parseSPNEGOAPReq decodes the bytes from an HTTP `Authorization: Negotiate`

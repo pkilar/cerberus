@@ -105,13 +105,13 @@ issuance · **LOG** = logging/secrets · **SC** = supply chain/deploy.
 
 ## 6. Executive summary
 
-82 threats were identified across 9 trust-boundary domains:
+83 threats were identified across 9 trust-boundary domains:
 
 | Severity | Count |
 |---|---|
 | Critical | 1 |
 | High | 30 |
-| Medium | 38 |
+| Medium | 39 |
 | Low | 13 |
 
 **The single Critical (`KMS-1`) and its siblings `KMS-2`/`SC-4` are not code defects — they are the load-bearing
@@ -132,7 +132,7 @@ first-alphabetical-group authorization rule (`AUTHZ-1`); (e) the optional OIDC b
 (`OIDC-1` algorithm confusion, `OIDC-2` issuer/JWKS trust), contained in code by the asymmetric-only signing
 allowlist (rejecting `none`/HS* at config load and at verification) and mandatory verified TLS to the IdP.
 
-## 7. Threat register (all 82)
+## 7. Threat register (all 83)
 
 | ID | Sev | DREAD | STRIDE | Title |
 |---|---|---|---|---|
@@ -176,6 +176,7 @@ allowlist (rejecting `none`/HS* at config load and at verification) and mandator
 | `KMS-3` | Medium | 5.6 | SE | Attestation document replay or forgery to bypass PCR binding |
 | `KMS-7` | Medium | 5.6 | TR | PCR values stale in KMS policy after EIF rebuild — legitimate enclave locked out; old image can still decrypt |
 | `EDGE-1` | Medium | 5.4 | ST | SPNEGO ticket replay within the 5-minute clock-skew window |
+| `EDGE-10` | Medium | 5.4 | SE | Client-chosen authenticator realm trusted as the identity realm (realm spoofing by any ticket holder) |
 | `EDGE-6` | Medium | 5.4 | DE | Unauthenticated /health flood starving enclave connection budget |
 | `AUTHZ-12` | Medium | 5.4 | E | Wildcard allowed_principals: literal '*' in cert principal rejected client-side but no server-side guard |
 | `DOS-8` | Medium | 5.4 | D | LDAP backend outage causes per-request timeout saturation on /sign for LDAP-backed groups |
@@ -519,6 +520,7 @@ This surface exists only when the optional `oauth:` block is enabled; when disab
 | `KMS-3` | Medium | 5.6 | SE | Attestation document replay or forgery to bypass PCR binding | Fresh RSA-2048 per process `attestation.go:46-54`; NSM-signed doc embeds the ephemeral pubkey; KMS validates the cert chain |
 | `KMS-7` | Medium | 5.6 | TR | Stale PCR in policy locks out new EIF / old image still decrypts | Update procedure `docs/kms-attestation-policy.md:99-116`; `pcr-manifest-{arch}.json` is source of truth |
 | `EDGE-1` | Medium | 5.4 | ST | SPNEGO ticket replay within the 5-minute clock-skew window | gokrb5 `IsReplay()` per-principal in-memory cache `service/APExchange.go:25-28`; GC'd at `MaxClockSkew` |
+| `EDGE-10` | Medium | 5.4 | SE | Client-chosen authenticator realm trusted as the identity realm | Fixed: the identity (user and realm) is taken from the KDC-issued ticket, and a request whose authenticator `crealm` differs from the ticket's is refused (`kerberos.go` `AuthenticateRequest`) and logged as `auth.kerberos.realm_mismatch` (Warn, attacker-supplied realm truncated to 256 bytes). Before the fix gokrb5 checked only the authenticator `cname` against the ticket's, so a holder of any valid service ticket could present any realm and steer `members:` matching, LDAP backend routing, `strip_realms`, `self_principal.realms`, the cert KeyID and the rate-limit key |
 | `EDGE-6` | Medium | 5.4 | DE | Unauthenticated /health flood starving enclave connection budget | `/health` reads only the cached snapshot (`health.go:99`); never opens VSOCK on the request path |
 | `AUTHZ-12` | Medium | 5.4 | E | Literal '*' principal rejected client-side but no server-side guard | Explicit `if p=="*"` 400 check `server.go:232-237`; cert issued for the requested principals (or their configured mapping) only; `*` is never issued and may be neither key nor target of a mapping (`config.Validate`) |
 | `DOS-8` | Medium | 5.4 | D | LDAP outage → per-request timeout saturation on /sign | Positive TTL cache + singleflight collapse `cache.go:56-83`; bounded per-backend timeout |
