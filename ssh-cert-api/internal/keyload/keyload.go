@@ -48,6 +48,9 @@ var (
 	errCanaryInconclusive = errors.New("KMS policy canary check inconclusive")
 	// errCanaryNoKeyID: the attested Decrypt reported no KeyId to pin the canary to.
 	errCanaryNoKeyID = errors.New("KMS policy canary check inconclusive: attested Decrypt returned no KeyId")
+	// errCanaryUnattestedLoad: the enclave loaded the CA key itself (development
+	// path), which means a non-attested KMS Decrypt of the CA key succeeded.
+	errCanaryUnattestedLoad = errors.New("KMS policy canary configured, but the enclave loaded the CA key without attestation")
 )
 
 // Option configures Run.
@@ -83,9 +86,13 @@ func Run(ctx context.Context, signer enclave.Signer, kmsDecrypter KMSDecrypter, 
 	}
 	if begin.Loaded {
 		// Development enclave decrypted the key itself; nothing more to do.
+		// That load was a plain, non-attested KMS Decrypt of the CA key. With a
+		// canary configured the operator asked for proof that the key policy
+		// denies exactly that; the dev path proves the opposite.
 		if o.canary != nil {
-			slog.Warn("keyload.canary.skipped",
-				"detail", "enclave loaded the CA key itself (no attestation); the KMS policy canary was not run")
+			slog.Error("keyload.canary.unattested_load",
+				"detail", "enclave loaded the CA key itself without attestation, so a non-attested KMS Decrypt succeeded; refusing to start (unset KMS_POLICY_CANARY_PATH for development enclaves)")
+			return errCanaryUnattestedLoad
 		}
 		return nil
 	}

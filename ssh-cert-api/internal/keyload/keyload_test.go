@@ -372,18 +372,30 @@ func TestCanary_CallCarriesAttestedKeyIDAndPrecedesComplete(t *testing.T) {
 	}
 }
 
-func TestCanary_DevPath_SkippedWithWarning(t *testing.T) {
+// TestCanary_DevPath_Refuses: on the development path the "enclave" decrypted
+// the CA key itself with a plain, non-attested KMS Decrypt. With a canary
+// configured the operator has asked for proof that the key policy denies exactly
+// that, and the dev path is proof that it does not, so the load must fail.
+func TestCanary_DevPath_Refuses(t *testing.T) {
 	rec := captureLogs(t)
 	signer := &fakeSigner{begin: &messages.BeginKeyLoadResponse{Loaded: true}}
 	kmsFake := &fakeKMS{}
-	if err := Run(t.Context(), signer, kmsFake, WithPolicyCanary(canaryBytes)); err != nil {
-		t.Fatal(err)
+	err := Run(t.Context(), signer, kmsFake, WithPolicyCanary(canaryBytes))
+	if !errors.Is(err, errCanaryUnattestedLoad) {
+		t.Fatalf("want errCanaryUnattestedLoad, got %v", err)
 	}
 	if kmsFake.plainCalls != 0 || kmsFake.called {
 		t.Error("no KMS call is expected on the dev path")
 	}
-	if !rec.has(slog.LevelWarn, "keyload.canary.skipped") {
-		t.Errorf("missing Warn keyload.canary.skipped; got %v", rec.recs)
+	if !rec.has(slog.LevelError, "keyload.canary.unattested_load") {
+		t.Errorf("missing Error keyload.canary.unattested_load; got %v", rec.recs)
+	}
+}
+
+func TestDevPath_WithoutCanaryStillLoads(t *testing.T) {
+	signer := &fakeSigner{begin: &messages.BeginKeyLoadResponse{Loaded: true}}
+	if err := Run(t.Context(), signer, &fakeKMS{}); err != nil {
+		t.Fatalf("dev path without a canary must keep working: %v", err)
 	}
 }
 

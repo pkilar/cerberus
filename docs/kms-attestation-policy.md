@@ -108,7 +108,8 @@ Install it where the service can read it (e.g. `/etc/cerberus/kms-policy-canary.
 
 - It proves only that a **plain** `Decrypt` is denied for the instance role. It does **not** prove the PCR0 (or other attestation) value in the policy is correct; a wrong PCR0 still passes here and instead surfaces as the attested `Decrypt` failing.
 - `AccessDeniedException` for some *other* reason (for example an encryption-context condition the canary does not satisfy, or an explicit deny unrelated to attestation) also passes the check, because the canary cannot tell the reasons apart.
-- It runs only on the attested path; on the development path (enclave without `/dev/nsm`) it is skipped with `keyload.canary.skipped`.
+- A development enclave (no `/dev/nsm`) decrypts the CA key itself with a plain `Decrypt`, which is exactly what the canary exists to rule out, so with `KMS_POLICY_CANARY_PATH` set that load is refused (`keyload.canary.unattested_load`). Leave the variable unset on development enclaves.
+- It cannot tell which key a mis-made canary was encrypted under if KMS authorizes against the blob's key rather than the requested `KeyId`; make the canary with the CA key's ARN (the command above) so the question never arises. The evaluation order has not been verified against live KMS.
 - A development policy with no `Condition` (see below) makes the canary fail by design.
 
 ## Development Mode
