@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,12 +30,17 @@ type oidcTestEnv struct {
 	priv   *rsa.PrivateKey
 	issuer string
 	now    time.Time
+	// jwksHits counts requests that reached the IdP's JWKS endpoint.
+	jwksHits atomic.Int64
+	// jwksOverride, when set, replaces the default JWKS response (one key: priv).
+	jwksOverride atomic.Pointer[http.HandlerFunc]
 }
 
 const testKeyID = "test-key"
 
 func newOIDCTestEnv(t *testing.T) *oidcTestEnv {
 	t.Helper()
+	env := &oidcTestEnv{}
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
@@ -51,7 +57,12 @@ func newOIDCTestEnv(t *testing.T) *oidcTestEnv {
 			"token_endpoint":         issuer + "/token",
 		})
 	})
-	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		env.jwksHits.Add(1)
+		if h := env.jwksOverride.Load(); h != nil {
+			(*h)(w, r)
+			return
+		}
 		set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
 			Key:       priv.Public(),
 			KeyID:     testKeyID,
@@ -83,7 +94,8 @@ func newOIDCTestEnv(t *testing.T) *oidcTestEnv {
 	now := time.Date(2026, 7, 9, 12, 0, 0, 0, time.UTC)
 	a.now = func() time.Time { return now }
 
-	return &oidcTestEnv{auth: a, priv: priv, issuer: issuer, now: now}
+	env.auth, env.priv, env.issuer, env.now = a, priv, issuer, now
+	return env
 }
 
 // baseClaims returns a valid claim set relative to the pinned clock.
