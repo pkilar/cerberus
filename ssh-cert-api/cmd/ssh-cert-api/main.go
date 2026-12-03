@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pkilar/cerberus/constants"
 	"github.com/pkilar/cerberus/logging"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/api"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/auth"
@@ -128,6 +129,27 @@ func main() {
 	}
 	loadCancel()
 	logging.Debug("Enclave CA key loaded successfully")
+
+	// The enclave signs whatever reaches its VSOCK port and cannot re-authorize
+	// (docs/THREAT-MODEL.md SIGN-1); only cerberus-vsock-watch's enforcing LSM
+	// gate stops other local accounts from connecting to it directly. Checked
+	// after the key load so vsock-watch (ordered Before= this unit) has had every
+	// chance to arm the gate. Advisory only: never fatal, never blocks startup.
+	gatePath := cmp.Or(os.Getenv("CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE"), constants.VsockWatchLSMStatusFile)
+	gateState, gateErr := readVsockGateState(gatePath)
+	if gateState == constants.VsockWatchLSMEnforce {
+		slog.Info("startup.vsock_enforced", "path", gatePath)
+	} else {
+		attrs := []any{
+			"state", gateState,
+			"path", gatePath,
+			"detail", "nothing is known to stop other local accounts from connecting to the enclave's VSOCK port and asking it to sign certificates for any principal; run cerberus-vsock-watch with --lsm-monitor --lsm-enforce (docs/vsock-connect-detection.md §4.6, docs/THREAT-MODEL.md SIGN-1)",
+		}
+		if gateErr != nil {
+			attrs = append(attrs, "error", gateErr)
+		}
+		slog.Warn("startup.vsock_unenforced", attrs...)
+	}
 
 	// --- 4. Initialize LDAP backends (optional) ---
 	// One Client per configured backend. Refuse to start if any initial

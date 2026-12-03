@@ -17,3 +17,10 @@ AWS_REGION=us-east-1
 
 # Enable debug-level logging (true/false).
 # DEBUG=false
+
+# Where cerberus-vsock-watch publishes its LSM gate's effective mode. Read once
+# after the CA key load: unless it says "enforce", the API logs
+# startup.vsock_unenforced, because any local account can then connect to the
+# enclave's VSOCK port and ask it to sign certificates directly. Change it only
+# if cerberus-vsock-watch's CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE is changed too.
+# CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE=/run/cerberus-vsock-watch/lsm-status

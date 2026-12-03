@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pkilar/cerberus/constants"
 	_ "github.com/pkilar/cerberus/logging" // configures slog process-wide (LOG_FORMAT, DEBUG)
 	"github.com/pkilar/cerberus/version"
 	"github.com/pkilar/cerberus/vsockwatch"
@@ -143,6 +144,7 @@ func run() int {
 	lsmEnforce := flag.Bool("lsm-enforce", env.Bool("CERBERUS_VSOCK_WATCH_LSM_ENFORCE", false), "actually deny a cgroup-mismatched connect() via the LSM gate (NOT exe/uid-checked — narrower than --block; requires --lsm-monitor; run --lsm-monitor alone across a real cerberus-api.service restart first — see docs/vsock-connect-detection.md §4.6)")
 	lsmAPISlice := flag.String("api-slice", envDefault("CERBERUS_VSOCK_WATCH_API_SLICE", ""), "the dedicated systemd slice unit containing ONLY cerberus-api.service (e.g. \"cerberus-api.slice\") — required when --lsm-enforce is set; sharing this slice with any other service weakens the LSM gate's identity check, see docs/vsock-connect-detection.md §4.6. Defaults to <unit base name>.slice derived from --unit if not set")
 	lsmEnforceStateFile := flag.String("lsm-enforce-state-file", envDefault("CERBERUS_VSOCK_WATCH_LSM_ENFORCE_STATE_FILE", "/run/cerberus-vsock-watch/lsm-enforce"), `runtime toggle for the LSM gate's enforce mode: contents ("true"/"false") are polled every --lsm-poll-interval and override --lsm-enforce without a restart; missing/malformed content leaves the mode unchanged`)
+	lsmStatusFile := flag.String("lsm-status-file", envDefault("CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE", constants.VsockWatchLSMStatusFile), "file the LSM gate's effective mode (enforce|monitor|off) is published to, so cerberus-api can warn while the gate is not enforcing; empty disables publishing")
 	lsmPollInterval := flag.Duration("lsm-poll-interval", env.Duration("CERBERUS_VSOCK_WATCH_LSM_POLL_INTERVAL", 250*time.Millisecond), "how often the LSM gate's --lsm-enforce-state-file runtime toggle is re-checked (the cgroup pin is resolved once at startup, not polled)")
 	showVersion := flag.Bool("V", false, "print version and exit")
 	flag.Parse()
@@ -160,6 +162,11 @@ func run() int {
 	if err := validateLSMFlags(*lsmMonitor, *lsmEnforce); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+
+	if !*lsmEnforce {
+		slog.Warn("vsockwatch.lsm.unenforced", "lsm_monitor", *lsmMonitor,
+			"detail", "any local account can connect() to the enclave's VSOCK port and request certificates directly; the detectors only alert. Set --lsm-monitor and --lsm-enforce to deny connects from outside the API slice (docs/vsock-connect-detection.md §4.6)")
 	}
 
 	apiSlice, err := deriveAPISlice(*lsmAPISlice, *unit, *lsmMonitor)
@@ -279,6 +286,11 @@ func run() int {
 	// than today's graceful auditd-only degradation. readyGate (unlike a
 	// sync.Once) retries on a later call if an earlier one's notify() failed
 	// transiently -- see readyNotifier's doc comment.
+	// Without the gate nothing is protecting the enclave port: say so before
+	// READY so cerberus-api never reads a stale file from a previous run.
+	if !*lsmMonitor {
+		vsockwatch.WriteLSMStatus(*lsmStatusFile, constants.VsockWatchLSMOff)
+	}
 	readyGate := &readyNotifier{}
 	onReady := func() { readyGate.tryNotify(sdNotifyReady) }
 
@@ -428,6 +440,7 @@ func run() int {
 			APISlice:         apiSlice,
 			PollInterval:     *lsmPollInterval,
 			EnforceStatePath: *lsmEnforceStateFile,
+			PublishMode:      func(mode string) { vsockwatch.WriteLSMStatus(*lsmStatusFile, mode) },
 		}
 		producersWG.Go(func() {
 			defer recoverDetector("lsm", func() {
