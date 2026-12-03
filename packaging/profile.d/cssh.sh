@@ -527,6 +527,19 @@ EOF
 
     while [ $# -gt 0 ]; do
         case "$1" in
+            # A value-taking option as the last argument has no value to take;
+            # `shift 2` would fail and leave the arguments unchanged, spinning
+            # this loop forever. Say so and stop.
+            --principals|--pubkey|--url|--cacert)
+                if [ $# -lt 2 ]; then
+                    printf 'cssh: %s requires a value\n' "$1" >&2
+                    _cssh_usage
+                    unset -f _cssh_usage _cssh_check_krb
+                    return 2
+                fi
+                ;;
+        esac
+        case "$1" in
             --principals)   principals="$2"; principals_set_by_flag=1; shift 2 ;;
             --principals=*) principals="${1#--principals=}"; principals_set_by_flag=1; shift ;;
             --pubkey)       pubkey="$2"; shift 2 ;;
@@ -634,14 +647,20 @@ EOF
         case "${CSSH_AUTOGEN:-1}" in
             0|false|no|off|FALSE|NO|OFF) : ;; # disabled — fall through to the error
             *)
-                local keydir
+                local keydir keydir_created=0
                 keydir=$(dirname "$privkey")
-                if [ ! -d "$keydir" ] && ! mkdir -p "$keydir" 2>/dev/null; then
-                    printf 'cssh: cannot create key directory: %s\n' "$keydir" >&2
-                    unset -f _cssh_check_krb
-                    return 1
+                if [ ! -d "$keydir" ]; then
+                    if ! mkdir -p "$keydir" 2>/dev/null; then
+                        printf 'cssh: cannot create key directory: %s\n' "$keydir" >&2
+                        unset -f _cssh_check_krb
+                        return 1
+                    fi
+                    keydir_created=1
                 fi
-                chmod 700 "$keydir" 2>/dev/null
+                # Tighten only a directory this call created. One that already
+                # existed (a shared directory, or "." when the key path has no
+                # directory part) is not cssh's to re-permission.
+                [ "$keydir_created" -eq 0 ] || chmod 700 "$keydir" 2>/dev/null
                 printf 'cssh: no SSH key at %s; generating an ed25519 keypair (set CSSH_AUTOGEN=0 to disable)\n' "$privkey" >&2
                 if ! ssh-keygen -t ed25519 -f "$privkey" -N '' \
                     -C "cssh ${USER:-$(id -un 2>/dev/null)}" >/dev/null 2>&1; then

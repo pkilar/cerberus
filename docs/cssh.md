@@ -250,8 +250,9 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 ## Behavior
 
 - **Key auto-generation.** If **neither** half of the key exists, `cssh`
-  generates a passphraseless ed25519 keypair at the target path (creating
-  `~/.ssh` as `0700`, the key as `0600`) before signing. A half-present key (one
+  generates a passphraseless ed25519 keypair at the target path (the key is
+  `0600`; a missing key directory is created as `0700`, but an existing
+  directory keeps its mode) before signing. A half-present key (one
   file missing) is left untouched and surfaces as an error rather than being
   clobbered. Disable with `CSSH_AUTOGEN=0` to require a pre-existing key.
 - **Cache.** A signed cert is reused only when it still covers the request:
