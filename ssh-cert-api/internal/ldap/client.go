@@ -108,14 +108,27 @@ func NewClient(backend config.LDAPBackend, keytabPath string, metrics *Metrics) 
 		return nil, err
 	}
 
+	cache := newCache(backend.CacheTTL)
+	cache.fetchTimeout = fetchBudget(backend.Timeout)
 	return &client{
 		backend:  backend,
 		bindCred: bc,
 		tlsBase:  tlsCfg,
 		resolver: net.DefaultResolver,
-		cache:    newCache(backend.CacheTTL),
+		cache:    cache,
 		metrics:  metrics,
 	}, nil
+}
+
+// fetchBudget bounds one shared per-uid fetch. timeout is the per-round-trip
+// bound, and one fetch can spend it on the dial, the bind and the search, then
+// again on the single reconnect retry. Config validation always sets a timeout;
+// the zero fallback only guards a directly constructed backend.
+func fetchBudget(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return defaultFetchTimeout
+	}
+	return 4 * timeout
 }
 
 // UserGroups returns the LDAP group DNs that shortUID belongs to. Cached for
@@ -258,13 +271,18 @@ func (c *client) Close() error {
 //
 // goldap v3.4.13 exposes no context-aware dial, so an in-flight round trip is
 // bounded by conn.SetTimeout, not ctx. We do honor an already-cancelled ctx
-// by failing fast before opening a socket.
+// by failing fast before opening a socket, and again once it holds the mutex:
+// the wait for the mutex can be as long as another request's whole round trip,
+// and a request whose caller is gone by then must not query the directory.
 func (c *client) searchWithReconnect(ctx context.Context, req *goldap.SearchRequest) (*goldap.SearchResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if err := c.ensureConnLocked(ctx); err != nil {
 		return nil, err
@@ -453,6 +471,11 @@ func (c *client) dialTarget(t target) (*goldap.Conn, error) {
 func (c *client) ensureConnLocked(ctx context.Context) error {
 	if c.conn != nil && !c.conn.IsClosing() {
 		return nil
+	}
+	// Dialing is the expensive, uncancellable part; do not start it for a
+	// caller that has already gone (this also guards the reconnect retry).
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	targets, err := c.orderedTargets(ctx)
 	if err != nil {
