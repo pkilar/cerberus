@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -237,5 +238,64 @@ func TestWebhookShipper_StalledServerDoesNotBlockForever(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("Ship took %v to return, want it bounded by webhookTimeout (~%v)", elapsed, webhookTimeout)
+	}
+}
+
+// TestWebhookShipper_ErrorDoesNotLeakURLToken: Slack and Teams webhook URLs
+// carry their secret in the path, and *url.Error.Error() prints the full URL.
+// The shipper's error ends up in logs, so only scheme://host may survive.
+func TestWebhookShipper_ErrorDoesNotLeakURLToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close() // nothing listens here any more: the dial is refused
+
+	const token = "T000SECRET/B000SECRET/xoxb-hunter2"
+	w := WebhookShipper{URL: "http://" + addr + "/services/" + token + "?key=querysecret"}
+	err = w.Ship(t.Context(), Alert{Kind: KindVSockAnomaly, Severity: "critical"})
+	if err == nil {
+		t.Fatal("Ship to a closed port returned nil")
+	}
+	for _, secret := range []string{"hunter2", "T000SECRET", "querysecret", "/services/"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error leaks %q: %v", secret, err)
+		}
+	}
+	if !strings.Contains(err.Error(), "http://"+addr) {
+		t.Errorf("error should still name scheme://host for diagnosis, got: %v", err)
+	}
+}
+
+func TestWebhookShipper_BadURLErrorDoesNotLeakToken(t *testing.T) {
+	// A control character makes http.NewRequest fail with a *url.Error that
+	// quotes the whole raw URL.
+	w := WebhookShipper{URL: "http://example.invalid/services/SECRETTOKEN\x7f"}
+	err := w.Ship(t.Context(), Alert{})
+	if err == nil {
+		t.Fatal("Ship with an unparseable URL returned nil")
+	}
+	if strings.Contains(err.Error(), "SECRETTOKEN") {
+		t.Errorf("error leaks the token: %v", err)
+	}
+}
+
+// The heartbeat URL is a secret in the same way (check-in services key on a
+// path token), so its client must redact too.
+func TestHeartbeatClient_ErrorDoesNotLeakURLToken(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	err = defaultHeartbeatClient{}.Do(t.Context(), "http://"+addr+"/ping/HBSECRET-uuid")
+	if err == nil {
+		t.Fatal("Do to a closed port returned nil")
+	}
+	if strings.Contains(err.Error(), "HBSECRET") {
+		t.Errorf("error leaks the heartbeat token: %v", err)
 	}
 }

@@ -267,7 +267,7 @@ func (w WebhookShipper) Ship(ctx context.Context, a Alert) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.URL, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("vsockwatch: build webhook request: %w", err)
+		return fmt.Errorf("vsockwatch: build webhook request: %w", redactURLError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -277,13 +277,37 @@ func (w WebhookShipper) Ship(ctx context.Context, a Alert) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("vsockwatch: webhook delivery failed: %w", err)
+		return fmt.Errorf("vsockwatch: webhook delivery failed: %w", redactURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("vsockwatch: webhook returned status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// redactURLError strips the secret-bearing parts of a webhook URL out of err.
+// Slack and Teams webhook URLs carry their token in the path, and a *url.Error
+// (what http.Client.Do and http.NewRequest return) prints its full URL, path
+// and query included -- straight into the logs. Only scheme://host survives,
+// which is enough to diagnose a connectivity failure. The wrapped cause is
+// kept (a dial or TLS error names a host:port, not the URL path).
+func redactURLError(err error) error {
+	ue, ok := errors.AsType[*url.Error](err)
+	if !ok {
+		return err
+	}
+	return &url.Error{Op: ue.Op, URL: redactedURL(ue.URL), Err: ue.Err}
+}
+
+// redactedURL reduces raw to scheme://host, or a fixed placeholder when it
+// does not parse into one.
+func redactedURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted>"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // isSlackWebhookURL reports whether rawURL's host is Slack's Incoming

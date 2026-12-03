@@ -23,11 +23,11 @@ func (defaultHeartbeatClient) Do(ctx context.Context, url string) error {
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, nil)
 	if err != nil {
-		return fmt.Errorf("vsockwatch: build heartbeat request: %w", err)
+		return fmt.Errorf("vsockwatch: build heartbeat request: %w", redactURLError(err))
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("vsockwatch: heartbeat delivery failed: %w", err)
+		return fmt.Errorf("vsockwatch: heartbeat delivery failed: %w", redactURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
