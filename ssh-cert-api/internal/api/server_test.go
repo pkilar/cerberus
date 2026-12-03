@@ -301,6 +301,7 @@ func TestHandleSignRequest_SendsDefensiveCopy(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	s.Router().ServeHTTP(httptest.NewRecorder(), r)
 
@@ -348,6 +349,7 @@ func TestHandleSignRequest_ClonesGrantedPrincipals(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -386,6 +388,7 @@ func TestHandleSignRequest_CertScopedToRequest(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["deploy"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -420,6 +423,7 @@ func TestHandleSignRequest_MappedPrincipalReachesSigner(t *testing.T) {
 	s := newServerForTest(t, &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "dave", Realm: "REALM.COM"}}, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -455,6 +459,7 @@ func TestHandleSignRequest_AllowedWithEmptyGrantDenied(t *testing.T) {
 	s := newServerForTest(t, &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "dave", Realm: "REALM.COM"}}, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -481,6 +486,7 @@ func TestHandleSignRequest_AllPrincipalsExpandsToIssuedSet(t *testing.T) {
 	s := newServerForTest(t, &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "dave", Realm: "REALM.COM"}}, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","all_principals":true}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -504,6 +510,7 @@ func TestHandleSignRequest_WildcardGroupGetsConcretePrincipal(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -529,6 +536,7 @@ func TestHandleSignRequest_WildcardRequestRejected(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["*"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -555,6 +563,7 @@ func TestHandleSignRequest_AllPrincipalsExpands(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","all_principals":true}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -580,6 +589,7 @@ func TestHandleSignRequest_AllPrincipalsMutualExclusion(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","all_principals":true,"principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -607,6 +617,7 @@ func TestHandleSignRequest_AllPrincipalsWildcardGroupRefused(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","all_principals":true}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -631,6 +642,7 @@ func TestHandleSignRequest_AllPrincipalsDenied(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","all_principals":true}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -653,6 +665,7 @@ func TestHandleSignRequest_SelfPrincipalIssuesUID(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","self_principal":true}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -678,6 +691,7 @@ func TestHandleSignRequest_SelfPrincipalMutualExclusion(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","self_principal":true,"principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -703,6 +717,7 @@ func TestHandleSignRequest_SelfPrincipalDenied(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","self_principal":true}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -730,6 +745,7 @@ func TestHandleSignRequest_SelfFallbackOwnIdentity(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["jsmith"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -761,6 +777,7 @@ func TestHandleSignRequest_SelfFallbackRejectsNonSelf(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -792,6 +809,7 @@ func TestHandleSignRequest_TooManyPrincipals(t *testing.T) {
 	body := `{"ssh_key":"ssh-rsa AAAA","principals":[` + strings.Join(quoted, ",") + `]}`
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -824,6 +842,7 @@ func TestHandleSignRequest_RateLimited(t *testing.T) {
 
 	send := func() int {
 		r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Negotiate x")
 		w := httptest.NewRecorder()
 		s.Router().ServeHTTP(w, r)
@@ -843,6 +862,7 @@ func TestAuthMiddleware_UnauthenticatedGets401(t *testing.T) {
 	s := newServerForTest(t, authN, &fakeAuthorizer{}, &fakeSigner{})
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{}`))
+	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
 
@@ -992,6 +1012,7 @@ func TestMetrics_BypassesAuthAndExposesCounters(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	warm := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	warm.Header.Set("Content-Type", "application/json")
 	warm.Header.Set("Authorization", "Negotiate x")
 	s.Router().ServeHTTP(httptest.NewRecorder(), warm)
 
@@ -1148,6 +1169,7 @@ func TestAuthMiddleware_LogClassification(t *testing.T) {
 			s := newServerForTest(t, authN, &fakeAuthorizer{}, &fakeSigner{})
 
 			r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{}`))
+			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			s.Router().ServeHTTP(w, r)
 
@@ -1204,6 +1226,7 @@ func TestHandleSignRequest_OIDCBearerAllowed(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer token")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -1234,6 +1257,7 @@ func TestHandleSignRequest_OIDCBearerNotAuthorized(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer token")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -1264,6 +1288,7 @@ func TestAuthMiddleware_WWWAuthenticateChallenge(t *testing.T) {
 			s := newServerWithConfig(t, cfg, authN, &fakeAuthorizer{}, &fakeSigner{})
 
 			r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{}`))
+			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			s.Router().ServeHTTP(w, r)
 
@@ -1317,6 +1342,7 @@ func TestHandleSignRequest_OIDCEndToEndRealAuthorizer(t *testing.T) {
 			s := newServerWithConfig(t, cfg, authN, authorizer, signer)
 
 			r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("Authorization", "Bearer token")
 			w := httptest.NewRecorder()
 			s.Router().ServeHTTP(w, r)
@@ -1422,6 +1448,7 @@ func TestHandleSignRequest_ResponseCarriesPolicyFingerprint(t *testing.T) {
 	signer := &fakeSigner{signed: "ssh-ed25519-cert-v01@openssh.com AAAA"}
 	s := newServerWithConfigForTest(t, cfg, authN, authZ, signer)
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -1453,6 +1480,7 @@ func TestHandleSignRequest_AllPrincipalsExpandsSelfTarget(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","all_principals":true}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -1476,6 +1504,7 @@ func TestHandleSignRequest_ReservedPrincipalRejected(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["`+config.SelfTarget+`"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -1509,6 +1538,7 @@ func TestHandleSignRequest_LoginAsIssuedAddsExtension(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root-ro"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -1539,6 +1569,7 @@ func TestHandleSignRequest_NoLoginAsIssuedExtensionByDefault(t *testing.T) {
 	s := newServerForTest(t, authN, authZ, signer)
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(`{"ssh_key":"k","principals":["root"]}`))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Negotiate x")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
@@ -1561,6 +1592,7 @@ func signWithPrincipals(t *testing.T, s *Server, principals ...string) *httptest
 	}
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(string(body)))
 	r.Header.Set("Authorization", "Negotiate x")
+	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
 	return w
@@ -1617,6 +1649,7 @@ func TestHandleSignRequest_MalformedUTF8PrincipalRejected(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader("{\"ssh_key\":\"k\",\"principals\":[\"ro\xffot\"]}"))
 	r.Header.Set("Authorization", "Negotiate x")
+	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	s.Router().ServeHTTP(w, r)
 	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "Invalid principal") {
@@ -1727,5 +1760,108 @@ func TestAuthMiddleware_ValidUsernamesAccepted(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestHandleSignRequest_RequiresJSONContentType guards against a cross-site
+// POST to /sign. Kerberos (SPNEGO) credentials are ambient: a browser set up to
+// negotiate with this host attaches them to any request it sends there, the way
+// it attaches cookies. A "simple" request (text/plain, form-encoded, multipart)
+// needs no CORS preflight, so requiring application/json turns any cross-origin
+// attempt into a preflighted one that this server never approves.
+func TestHandleSignRequest_RequiresJSONContentType(t *testing.T) {
+	rules := &config.CertificateRules{Validity: "1h", AllowedPrincipals: config.PlainPrincipals("root")}
+	body := `{"ssh_key":"k","principals":["root"]}`
+	cases := []struct {
+		contentType string
+		wantStatus  int
+	}{
+		{"", http.StatusUnsupportedMediaType},
+		{"text/plain", http.StatusUnsupportedMediaType},
+		{"text/plain; charset=utf-8", http.StatusUnsupportedMediaType},
+		{"application/x-www-form-urlencoded", http.StatusUnsupportedMediaType},
+		{"multipart/form-data; boundary=x", http.StatusUnsupportedMediaType},
+		{"application/json-patch+json", http.StatusUnsupportedMediaType},
+		{"application/json", http.StatusOK},
+		{"application/json; charset=utf-8", http.StatusOK},
+		{"Application/JSON", http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.contentType, func(t *testing.T) {
+			authN := &fakeAuthenticator{user: &auth.AuthenticatedUser{Username: "alice", Realm: "EXAMPLE.COM"}}
+			authZ := &fakeAuthorizer{result: &authz.AuthorizationResult{
+				Allowed: true, GroupName: "admin", CertificateRules: rules, GrantedPrincipals: []string{"root"},
+			}}
+			signer := &fakeSigner{signed: "ok"}
+			s := newServerForTest(t, authN, authZ, signer)
+			r := httptest.NewRequest(http.MethodPost, "/sign", strings.NewReader(body))
+			r.Header.Set("Authorization", "Negotiate stub")
+			if tc.contentType != "" {
+				r.Header.Set("Content-Type", tc.contentType)
+			}
+			w := httptest.NewRecorder()
+			s.Router().ServeHTTP(w, r)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("Content-Type %q: status = %d, want %d; body=%s", tc.contentType, w.Code, tc.wantStatus, w.Body.String())
+			}
+			if tc.wantStatus != http.StatusOK && signer.got != nil {
+				t.Errorf("Content-Type %q: the enclave was asked to sign a rejected request", tc.contentType)
+			}
+		})
+	}
+}
+
+// TestHealth_StaleLoggedOnTransitionOnly guards against /health flooding the
+// log: it is unauthenticated, so logging staleness on every request would let
+// any caller write to the log at line rate while the monitor is stuck.
+func TestHealth_StaleLoggedOnTransitionOnly(t *testing.T) {
+	logs := captureLogs(t)
+	signer := &fakeSigner{pingResp: &messages.PingResponse{SignerLoaded: true}}
+	monitor := newHealthMonitor(signer, 1*time.Hour, 100*time.Millisecond)
+	monitor.Start(t.Context())
+	s, err := NewServer(&config.Config{}, &fakeAuthenticator{err: errors.New("unused")}, &fakeAuthorizer{}, signer, monitor)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	hit := func(wantStatus int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.Router().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", nil))
+		if w.Code != wantStatus {
+			t.Fatalf("/health status = %d, want %d", w.Code, wantStatus)
+		}
+	}
+	count := func(msg string) int {
+		n := 0
+		for _, r := range logs() {
+			if r.Message == msg {
+				n++
+			}
+		}
+		return n
+	}
+	setAge := func(age time.Duration) {
+		monitor.state.Store(&healthSnapshot{SignerLoaded: true, LastChecked: time.Now().Add(-age)})
+	}
+
+	setAge(2 * healthStaleAfter)
+	for range 5 {
+		hit(http.StatusServiceUnavailable)
+	}
+	if got := count("health.stale"); got != 1 {
+		t.Fatalf("health.stale logged %d times for one stale period, want 1", got)
+	}
+
+	setAge(0)
+	hit(http.StatusOK)
+	hit(http.StatusOK)
+	if got := count("health.stale.recovered"); got != 1 {
+		t.Fatalf("health.stale.recovered logged %d times, want 1", got)
+	}
+
+	setAge(2 * healthStaleAfter)
+	hit(http.StatusServiceUnavailable)
+	if got := count("health.stale"); got != 2 {
+		t.Fatalf("health.stale logged %d times after a second stale period, want 2", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"mime"
 	"net/http"
 	"runtime/debug"
 	"slices"
@@ -249,6 +250,19 @@ func (s *Server) handleSignRequest(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(messages.SigningResponse{Error: "Failed to get authenticated user"})
+		return
+	}
+
+	// Only application/json is accepted. Kerberos credentials are ambient, so a
+	// browser configured to negotiate with this host would attach them to a
+	// cross-site form or text/plain POST, which needs no CORS preflight.
+	// Requiring a non-simple content type forces a preflight this server never
+	// approves.
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		outcome = outcomeUnsupportedMediaType
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_ = json.NewEncoder(w).Encode(messages.SigningResponse{Error: "Content-Type must be application/json"})
 		return
 	}
 
@@ -651,11 +665,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap := s.healthMonitor.Snapshot()
+	var age time.Duration
+	if snap != nil {
+		age = time.Since(snap.LastChecked)
+	}
+	stale := snap != nil && age > healthStaleAfter
+	// /health is unauthenticated, so log only when staleness starts or ends,
+	// never per request: otherwise any caller could write to the log at line
+	// rate for as long as the monitor is stuck.
+	if s.healthMonitor.noteStale(stale) {
+		if stale {
+			slog.Warn("health.stale", "age", age)
+		} else {
+			slog.Info("health.stale.recovered")
+		}
+	}
 	switch {
 	case snap == nil:
 		writeReply(http.StatusServiceUnavailable, "starting up")
-	case time.Since(snap.LastChecked) > healthStaleAfter:
-		slog.Warn("health.stale", "age", time.Since(snap.LastChecked))
+	case stale:
 		writeReply(http.StatusServiceUnavailable, "health check stale")
 	case snap.LastError != "":
 		writeReply(http.StatusServiceUnavailable, "enclave unreachable")
