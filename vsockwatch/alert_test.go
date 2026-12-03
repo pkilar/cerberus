@@ -353,3 +353,16 @@ func TestSlackPayload_HostileFieldsCannotForgeLinesOrFormatting(t *testing.T) {
 		}
 	}
 }
+
+func TestSlackPayload_ShowsSuppressedRepeatsAndTarget(t *testing.T) {
+	a := Alert{Kind: KindVSockAnomaly, Severity: "critical", Target: "16:5000", SuppressedRepeats: 41}
+	text := slackPayload(a).Text
+	for _, want := range []string{"Suppressed repeats:* 41", "`16:5000`"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("slack text missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(slackPayload(Alert{Kind: KindVSockAnomaly, Severity: "critical"}).Text, "Suppressed") {
+		t.Error("a zero SuppressedRepeats must not render a line")
+	}
+}

@@ -62,6 +62,17 @@ type Alert struct {
 	Comm     string `json:"comm,omitempty"`
 	Exe      string `json:"exe,omitempty"`
 	CgroupID uint64 `json:"cgroup_id,omitempty"`
+	// Target is the connect() destination as "cid:port" ("unknown" when the
+	// detector could not read the sockaddr). Part of the dedupe identity: the
+	// same process connecting somewhere else is a different alert.
+	Target string `json:"target,omitempty"`
+
+	// SuppressedRepeats counts identical alerts (same kind, detector, pid, exe
+	// and target) that AsyncShipper's dedupe withheld from the webhook since
+	// the previous delivery of this alert. The local log is never deduped, so
+	// it carries every copy itself. Zero (and omitted) when nothing was
+	// suppressed.
+	SuppressedRepeats int `json:"suppressed_repeats,omitempty"`
 
 	// LSMMode and LSMDenied are set only on a KindVSockLSMBlock alert:
 	// LSMMode is "monitor" or "enforce" (which mode the gate was running in
@@ -87,7 +98,16 @@ func NewAnomalyAlert(ev Event, cls Classification) Alert {
 		Comm:     ev.Comm,
 		Exe:      ev.Exe,
 		CgroupID: ev.CgroupID,
+		Target:   targetString(ev),
 	}
+}
+
+// targetString renders ev's destination for Alert.Target.
+func targetString(ev Event) string {
+	if ev.AddrUnreadable {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d:%d", ev.Addr.CID, ev.Addr.Port)
 }
 
 // NewLSMBlockAlert builds an Alert for a cgroup-mismatch event from the
@@ -111,6 +131,7 @@ func NewLSMBlockAlert(ev Event, cls Classification, mode string, denied bool) Al
 		Comm:      ev.Comm,
 		Exe:       ev.Exe,
 		CgroupID:  ev.CgroupID,
+		Target:    targetString(ev),
 		LSMMode:   mode,
 		LSMDenied: denied,
 	}
@@ -283,9 +304,23 @@ func (w WebhookShipper) Ship(ctx context.Context, a Alert) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("vsockwatch: webhook returned status %d", resp.StatusCode)
+		return &webhookStatusError{Code: resp.StatusCode}
 	}
 	return nil
+}
+
+// webhookStatusError is a non-2xx webhook response. It reports itself
+// Permanent for a 4xx other than 408 (timeout) and 429 (rate limited): those
+// mean the receiver rejected this request (bad or revoked URL, malformed
+// payload), which repeating cannot fix. 5xx, 408 and 429 are transient.
+type webhookStatusError struct{ Code int }
+
+func (e *webhookStatusError) Error() string {
+	return fmt.Sprintf("vsockwatch: webhook returned status %d", e.Code)
+}
+
+func (e *webhookStatusError) Permanent() bool {
+	return e.Code >= 400 && e.Code < 500 && e.Code != http.StatusRequestTimeout && e.Code != http.StatusTooManyRequests
 }
 
 // redactURLError strips the secret-bearing parts of a webhook URL out of err.
@@ -353,6 +388,12 @@ func slackPayload(a Alert) slackWebhookPayload {
 	}
 	if a.CgroupID != 0 {
 		fmt.Fprintf(&b, "*Cgroup ID:* %d\n", a.CgroupID)
+	}
+	if a.Target != "" {
+		fmt.Fprintf(&b, "*Target:* `%s`\n", slackEscape(a.Target))
+	}
+	if a.SuppressedRepeats > 0 {
+		fmt.Fprintf(&b, "*Suppressed repeats:* %d identical alerts withheld since the last one\n", a.SuppressedRepeats)
 	}
 	if a.LSMMode != "" {
 		fmt.Fprintf(&b, "*LSM mode:* %s  *Denied:* %t\n", a.LSMMode, a.LSMDenied)

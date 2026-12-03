@@ -2,8 +2,12 @@ package vsockwatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -40,28 +44,120 @@ var shipDrainTimeout = 5 * time.Second
 // is canceled and a best-effort drain (bounded by shipDrainTimeout)
 // completes.
 type AsyncShipper struct {
+	// inner is the slow, remote channel (the webhook): queued, retried and
+	// deduplicated. May be nil when no remote channel is configured.
 	inner Shipper
 	queue chan Alert
+
+	// local, if set, records every alert synchronously inside Ship, before and
+	// independent of the remote queue. It is the always-available copy, so a
+	// slow, failing or full webhook path can never lose the local record.
+	local Shipper
+	retry RetryPolicy
+	// dedupe is nil when disabled.
+	dedupe *dedupeTable
+	// now is time.Now; a field so tests can move the dedupe clock.
+	now func() time.Time
+}
+
+// AsyncOption configures optional AsyncShipper behavior.
+type AsyncOption func(*AsyncShipper)
+
+// WithLocal sets the Shipper that records every alert synchronously, ahead
+// of the remote queue (see AsyncShipper.local). It must be fast and must not
+// depend on the network: it runs on the detector's event-consumption
+// goroutine. Every alert reaches it, including duplicates the remote dedupe
+// suppresses -- the local log is the complete record.
+func WithLocal(l Shipper) AsyncOption {
+	return func(s *AsyncShipper) { s.local = l }
+}
+
+// RetryPolicy bounds how a failed remote delivery is retried. The zero value
+// makes a single attempt.
+type RetryPolicy struct {
+	// MaxAttempts is the total number of attempts (first try included); values
+	// below 2 mean no retry.
+	MaxAttempts int
+	// Base is the wait before the first retry; it doubles per attempt up to
+	// Max, and the actual wait is jittered to between half and all of that.
+	Base time.Duration
+	Max  time.Duration
+}
+
+// DefaultRetryPolicy gives a transient webhook outage roughly 15s of retries
+// (0.5s, 1s, 2s, 4s, 8s, each jittered) before the alert is given up on -- the
+// local log already holds it by then.
+var DefaultRetryPolicy = RetryPolicy{MaxAttempts: 6, Base: 500 * time.Millisecond, Max: 8 * time.Second}
+
+// DefaultDedupeWindow is the window main wires for WithDedupe: long enough to
+// collapse a connect() flood into one webhook message plus a count, short
+// enough that a persistent attacker is re-announced every half minute.
+const DefaultDedupeWindow = 30 * time.Second
+
+// WithRetry enables bounded, jittered, context-aware retry of remote delivery.
+func WithRetry(p RetryPolicy) AsyncOption {
+	return func(s *AsyncShipper) { s.retry = p }
+}
+
+// WithDedupe suppresses remote copies of identical alerts (same kind,
+// detector, pid, exe and target) arriving within window of the first. See
+// dedupeTable.
+func WithDedupe(window time.Duration) AsyncOption {
+	return func(s *AsyncShipper) {
+		if window > 0 {
+			s.dedupe = newDedupeTable(window)
+		}
+	}
 }
 
 // NewAsyncShipper builds an AsyncShipper around inner with a bounded queue
 // of size. A size <= 0 uses defaultShipQueueSize.
-func NewAsyncShipper(inner Shipper, size int) *AsyncShipper {
+func NewAsyncShipper(inner Shipper, size int, opts ...AsyncOption) *AsyncShipper {
 	if size <= 0 {
 		size = defaultShipQueueSize
 	}
-	return &AsyncShipper{inner: inner, queue: make(chan Alert, size)}
+	s := &AsyncShipper{inner: inner, queue: make(chan Alert, size), now: time.Now}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
 var _ Shipper = (*AsyncShipper)(nil)
 
-// Ship enqueues the given Alert for delivery and returns immediately. If the
-// queue is full — inner is delivering slower than alerts arrive — the Alert
-// is dropped rather than blocking the caller; the caller is expected to log
-// the returned error (see AuditWatcher.handleLine / ebpf.Watcher.Run), since
-// a full delivery queue must never be a silent gap in an already-fired
-// alert.
-func (s *AsyncShipper) Ship(_ context.Context, a Alert) error {
+// Ship records a on the local channel (synchronously, always), then enqueues
+// it for remote delivery and returns immediately. If the queue is full —
+// inner is delivering slower than alerts arrive — the remote copy is dropped
+// rather than blocking the caller; the caller is expected to log the
+// returned error (see AuditWatcher.handleLine / ebpf.Watcher.Run), since a
+// full delivery queue must never be a silent gap in an already-fired alert.
+// The local record exists by then either way. With dedupe enabled, an alert
+// identical to one already sent within the window is counted instead of
+// queued, so a flood of copies can neither fill the queue nor push a distinct
+// alert out of it.
+func (s *AsyncShipper) Ship(ctx context.Context, a Alert) error {
+	var errs []error
+	if s.local != nil {
+		if err := s.local.Ship(ctx, a); err != nil {
+			errs = append(errs, fmt.Errorf("local: %w", err))
+		}
+	}
+	if s.inner != nil {
+		if err := s.enqueue(a); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *AsyncShipper) enqueue(a Alert) error {
+	if s.dedupe != nil {
+		repeats, send := s.dedupe.admit(a, s.now())
+		if !send {
+			return nil
+		}
+		a.SuppressedRepeats = repeats
+	}
 	select {
 	case s.queue <- a:
 		return nil
@@ -70,16 +166,30 @@ func (s *AsyncShipper) Ship(_ context.Context, a Alert) error {
 	}
 }
 
-// Run drains the queue and calls inner.Ship for each Alert until ctx is
+// Run drains the queue and delivers each Alert via inner until ctx is
 // canceled, then makes a best-effort attempt (bounded by shipDrainTimeout)
 // to flush whatever is still queued before returning — an alert Ship already
 // accepted should not be silently lost just because shutdown began a moment
 // later.
 func (s *AsyncShipper) Run(ctx context.Context) error {
+	var flushC <-chan time.Time
+	if s.dedupe != nil {
+		t := time.NewTicker(s.dedupe.window)
+		defer t.Stop()
+		flushC = t.C
+	}
 	for {
 		select {
 		case a := <-s.queue:
-			s.deliver(ctx, a)
+			if err := s.deliver(ctx, a); err != nil && ctx.Err() != nil {
+				// Interrupted by shutdown mid-retry (or before the first
+				// attempt): not delivered, so give it the drain's fresh,
+				// bounded context rather than losing it.
+				s.drain(a) //nolint:contextcheck
+				return ctx.Err()
+			}
+		case <-flushC:
+			s.flushDedupe(ctx)
 		case <-ctx.Done():
 			// drain() deliberately does not take ctx (already canceled here)
 			// -- it uses its own independent context internally so a
@@ -92,31 +202,197 @@ func (s *AsyncShipper) Run(ctx context.Context) error {
 	}
 }
 
-func (s *AsyncShipper) deliver(ctx context.Context, a Alert) {
-	if err := s.inner.Ship(ctx, a); err != nil {
-		slog.Error("vsockwatch.ship.delivery_failed", "kind", a.Kind, "detector", a.Detector, "error", err)
+// flushDedupe delivers, for every dedupe entry whose window has closed with
+// suppressed copies outstanding, one alert carrying that count. Without it a
+// burst followed by silence would take its repeat count to the grave: the
+// count normally rides on the NEXT identical alert, which may never come.
+func (s *AsyncShipper) flushDedupe(ctx context.Context) {
+	if s.dedupe == nil || s.inner == nil {
+		return
+	}
+	for _, a := range s.dedupe.expire(s.now()) {
+		_ = s.deliver(ctx, a)
 	}
 }
 
-// drain makes a bounded best-effort delivery attempt for whatever is left in
-// the queue at shutdown, using an independent context (not the one Run was
-// canceled with) so delivery isn't killed by the same cancellation it's
-// racing — the same pattern main.go's fatalShutdown uses for its own final
-// alert.
-func (s *AsyncShipper) drain() {
-	deadline := time.NewTimer(shipDrainTimeout)
-	defer deadline.Stop()
+// deliver sends a via inner, retrying per s.retry. It logs a final failure
+// itself and also returns it, so Run can tell a shutdown interruption from an
+// ordinary delivery failure.
+func (s *AsyncShipper) deliver(ctx context.Context, a Alert) error {
+	err := s.retry.do(ctx, func() error { return s.inner.Ship(ctx, a) })
+	if err != nil {
+		slog.Error("vsockwatch.ship.delivery_failed", "kind", a.Kind, "detector", a.Detector, "error", err)
+	}
+	return err
+}
+
+// drain makes a bounded best-effort delivery attempt for pending and
+// whatever is left in the queue at shutdown, using an independent context
+// (not the one Run was canceled with) so delivery isn't killed by the same
+// cancellation it's racing — the same pattern main.go's fatalShutdown uses
+// for its own final alert. The whole drain, retries included, is bounded by
+// shipDrainTimeout.
+func (s *AsyncShipper) drain(pending ...Alert) {
+	ctx, cancel := context.WithTimeout(context.Background(), shipDrainTimeout)
+	defer cancel()
+	for _, a := range pending {
+		_ = s.deliver(ctx, a)
+	}
 	for {
 		select {
 		case a := <-s.queue:
-			s.deliver(context.Background(), a)
-		case <-deadline.C:
+			_ = s.deliver(ctx, a)
+		default:
+			return
+		}
+		if ctx.Err() != nil {
 			if n := len(s.queue); n > 0 {
 				slog.Error("vsockwatch.ship.drain_timed_out", "queued_undelivered", n)
 			}
 			return
-		default:
-			return
 		}
 	}
+}
+
+// permanentError is implemented by delivery errors that retrying cannot fix.
+type permanentError interface{ Permanent() bool }
+
+// isPermanent reports whether err (or anything it wraps) says retrying is
+// pointless.
+func isPermanent(err error) bool {
+	var pe permanentError
+	return errors.As(err, &pe) && pe.Permanent()
+}
+
+// do runs op, retrying a failure per p. The loop checks ctx before every
+// attempt, waits out each backoff in a select on ctx.Done (never a bare
+// sleep), and jitters the wait so many shippers recovering from one outage do
+// not retry in lockstep.
+func (p RetryPolicy) do(ctx context.Context, op func() error) error {
+	var err error
+	for attempt := 1; ; attempt++ {
+		if cerr := ctx.Err(); cerr != nil {
+			return errors.Join(err, cerr)
+		}
+		err = op()
+		if err == nil || isPermanent(err) || attempt >= p.MaxAttempts {
+			return err
+		}
+		timer := time.NewTimer(p.backoff(attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(err, ctx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+// backoff is the wait after the given (1-based) failed attempt: Base doubled
+// per attempt, capped at Max, then jittered into [d/2, d].
+func (p RetryPolicy) backoff(attempt int) time.Duration {
+	d := p.Base
+	for i := 1; i < attempt && (p.Max <= 0 || d < p.Max); i++ {
+		d *= 2
+	}
+	if p.Max > 0 && d > p.Max {
+		d = p.Max
+	}
+	if d <= 1 {
+		return d
+	}
+	half := d / 2
+	// #nosec G404 -- retry jitter only needs to decorrelate retries, not resist prediction.
+	return half + time.Duration(rand.Int64N(int64(d-half)+1))
+}
+
+// dedupeMaxKeys bounds the dedupe table so a flood of DISTINCT alerts cannot
+// grow it without limit; past it, new keys simply bypass dedupe (they are
+// sent), which fails toward more alerts, never fewer.
+const dedupeMaxKeys = 1024
+
+// dedupeEntry tracks one alert identity inside its window.
+type dedupeEntry struct {
+	start      time.Time
+	suppressed int
+	// first is the alert that opened the window, kept so flush can re-send it
+	// with the final count.
+	first Alert
+}
+
+// dedupeTable suppresses repeats of an identical alert within a window.
+// The first alert of an identity is sent at once; later ones inside the window
+// are only counted. The count is attached to the next delivery of that
+// identity (first alert after the window) or, if none comes, to a flush.
+type dedupeTable struct {
+	window time.Duration
+
+	mu      sync.Mutex
+	entries map[string]*dedupeEntry
+}
+
+func newDedupeTable(window time.Duration) *dedupeTable {
+	return &dedupeTable{window: window, entries: make(map[string]*dedupeEntry)}
+}
+
+// dedupeKey is the alert's identity: kind, detector, pid, exe and target.
+// An alert not about a specific process (detector tampering has neither pid nor
+// exe) has nothing else to tell two of them apart, so its reason joins the key.
+func dedupeKey(a Alert) string {
+	key := string(a.Kind) + "\x00" + string(a.Detector) + "\x00" + strconv.FormatUint(uint64(a.PID), 10) +
+		"\x00" + a.Exe + "\x00" + a.Target
+	if a.PID == 0 && a.Exe == "" {
+		key += "\x00" + a.Reason
+	}
+	return key
+}
+
+// admit reports whether a should be sent now and, if so, how many identical
+// alerts were suppressed since this identity was last sent.
+func (t *dedupeTable) admit(a Alert, now time.Time) (repeats int, send bool) {
+	key := dedupeKey(a)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if e, ok := t.entries[key]; ok {
+		if now.Sub(e.start) < t.window {
+			e.suppressed++
+			return 0, false
+		}
+		repeats = e.suppressed
+		t.entries[key] = &dedupeEntry{start: now, first: a}
+		return repeats, true
+	}
+	if len(t.entries) >= dedupeMaxKeys {
+		t.expireLocked(now) // only reclaims space; the returned flushes are not needed here
+		if len(t.entries) >= dedupeMaxKeys {
+			return 0, true
+		}
+	}
+	t.entries[key] = &dedupeEntry{start: now, first: a}
+	return 0, true
+}
+
+// expire removes entries whose window has closed and returns, for each one
+// with suppressed copies, a copy of its first alert carrying that count.
+func (t *dedupeTable) expire(now time.Time) []Alert {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.expireLocked(now)
+}
+
+func (t *dedupeTable) expireLocked(now time.Time) []Alert {
+	var flush []Alert
+	for k, e := range t.entries {
+		if now.Sub(e.start) < t.window {
+			continue
+		}
+		delete(t.entries, k)
+		if e.suppressed > 0 {
+			a := e.first
+			a.SuppressedRepeats = e.suppressed
+			flush = append(flush, a)
+		}
+	}
+	return flush
 }
