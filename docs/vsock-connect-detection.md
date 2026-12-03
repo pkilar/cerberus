@@ -136,8 +136,16 @@ A `connect()` to `(CID=16, port=5000)` is **expected** iff all of:
 - `exe` resolves to the packaged binary path (`/usr/bin/ssh-cert-api`; configurable per §4.3)
 - `uid` matches the `cerberus` service account's uid, resolved dynamically at the watcher's startup (not
   hardcoded — differs per install)
-- *(stronger, optional)* the process's cgroup matches `<Allowlist.Slice>/cerberus-api.service` — catches an
-  attacker who copies the binary to the same path outside systemd, or spoofs `argv[0]`
+- the process's cgroup matches `<Allowlist.Slice>/cerberus-api.service` — catches an attacker who copies the
+  binary to the same path outside systemd, or spoofs `argv[0]`. The eBPF path carries the connecting task's
+  cgroup id; the auditd path has none, so the watcher best-effort reads `/proc/<pid>/cgroup` for the audited pid
+  and compares the same way. This check does not fail open: if the **expected** cgroup cannot be resolved (wrong
+  `--api-slice`/`--unit`, cgroup v1, unit not running), or the audited process already exited so its cgroup cannot
+  be read, the event is `Indeterminate` (alert, never `--block`). A lookup failure is logged at Warn
+  (`vsockwatch.allowlist.cgroup_lookup_failed`) once per state change, with an Info on recovery. Consequence on
+  a host where the cgroup check can never resolve (cgroup v1, or a unit without the packaged `Slice=`), every
+  enclave connect — including the legitimate one — alerts, which is the intent: a misconfiguration must not
+  silently remove the strongest identity signal.
 
 Anything else connecting to `CID 16, port 5000` is an **anomaly** → alert at `critical` severity immediately.
 

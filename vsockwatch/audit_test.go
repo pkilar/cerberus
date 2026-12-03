@@ -269,7 +269,10 @@ func TestAuditWatcher_Run_NoAlertForExpectedCaller(t *testing.T) {
 	}
 
 	shipper := &fakeShipper{}
-	allow := testAllowlist(999, nil, 0, errors.New("no cgroup"))
+	// The audit path now checks the audited pid's cgroup (best effort, via
+	// /proc/<pid>/cgroup), so the expected caller must resolve and match.
+	allow := testAllowlist(999, nil, 777, nil)
+	allow.procCgroupPath = func(uint32) (string, error) { return "/system.slice/cerberus-api.service", nil }
 	w := &AuditWatcher{
 		Path:         path,
 		PollInterval: 10 * time.Millisecond,
