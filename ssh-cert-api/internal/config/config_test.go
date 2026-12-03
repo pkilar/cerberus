@@ -1388,6 +1388,13 @@ func TestValidate_LDAPSRVAllowedTargetDomains(t *testing.T) {
 		{"underscore", []string{"_msdcs.example.net"}, "must not start with '_'"},
 		{"wildcard", []string{"*.example.net"}, "wildcard"},
 		{"leading dot", []string{".example.net"}, "allowed_target_domains"},
+		// A bare TLD or single-label name would trust every host under it and
+		// defeat the pin.
+		{"tld", []string{"com"}, "at least two labels"},
+		{"single label", []string{"corp"}, "at least two labels"},
+		{"single label with trailing dot", []string{"local."}, "at least two labels"},
+		{"one bad entry among good ones", []string{"dirs.example.net", "net"}, "at least two labels"},
+		{"empty label", []string{"dirs..example.net"}, "at least two labels"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1403,6 +1410,44 @@ func TestValidate_LDAPSRVAllowedTargetDomains(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestValidate_LDAPSRVImpliedAllowedDomain pins the same breadth rule for the
+// default bound: srv.domain becomes the allowed target domain when
+// allowed_target_domains is empty, so a single-label domain would trust every
+// host under it. When the list is set, srv.domain is only the query name.
+func TestValidate_LDAPSRVImpliedAllowedDomain(t *testing.T) {
+	tests := []struct {
+		name    string
+		domain  string
+		allowed []string
+		wantErr string // "" means valid
+	}{
+		{"two labels", "corp.example", nil, ""},
+		{"two labels with trailing dot", "corp.example.", nil, ""},
+		{"single label, implied", "corp", nil, "at least two labels"},
+		{"single label with trailing dot, implied", "corp.", nil, "at least two labels"},
+		{"upper-case TLD, implied", "COM", nil, "at least two labels"},
+		{"single label, list set", "corp", []string{"dirs.example.net"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := validSRVBackendForTest()
+			b.SRV.Domain = tt.domain
+			b.SRV.AllowedTargetDomains = tt.allowed
+			c := &Config{LDAP: []LDAPBackend{b}}
+			err := c.validateLDAP()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("expected valid, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "srv.domain") {
+				t.Fatalf("want an srv.domain error containing %q, got %v", tt.wantErr, err)
 			}
 		})
 	}

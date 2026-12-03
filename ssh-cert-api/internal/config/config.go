@@ -764,6 +764,13 @@ func validateLDAPSRV(b *LDAPBackend) error {
 	if err := validateBareDomain(b.Name, "srv.domain", b.SRV.Domain); err != nil {
 		return err
 	}
+	// With no allowed_target_domains, srv.domain is the bound every SRV target
+	// must sit under, so it gets the same breadth rule as the list entries.
+	if len(b.SRV.AllowedTargetDomains) == 0 {
+		if err := requireMultiLabelDomain(b.Name, "srv.domain", b.SRV.Domain); err != nil {
+			return fmt.Errorf("%w (it is the allowed target domain unless srv.allowed_target_domains is set)", err)
+		}
+	}
 	for i, d := range b.SRV.AllowedTargetDomains {
 		field := fmt.Sprintf("srv.allowed_target_domains[%d]", i)
 		if strings.TrimSpace(d) == "" {
@@ -779,6 +786,9 @@ func validateLDAPSRV(b *LDAPBackend) error {
 		if strings.HasPrefix(d, ".") {
 			return fmt.Errorf("ldap[%s]: %s %q must not start with '.'; a domain already covers its subdomains",
 				b.Name, field, d)
+		}
+		if err := requireMultiLabelDomain(b.Name, field, d); err != nil {
+			return err
 		}
 	}
 	if b.SRV.Service != "" && !isDNSLabel(b.SRV.Service) {
@@ -815,6 +825,18 @@ func validateLDAPURL(backend, raw string) error {
 	}
 	if (u.Scheme != "ldap" && u.Scheme != "ldaps") || !strings.HasPrefix(raw, u.Scheme+"://") {
 		return fmt.Errorf("ldap[%s]: url %q must use the scheme ldap:// or ldaps:// (lower case)", backend, raw)
+	}
+	return nil
+}
+
+// requireMultiLabelDomain refuses a domain with fewer than two non-empty labels
+// (one trailing dot ignored). A bound such as "com" or "corp" would trust every
+// host under it, which defeats the SRV target pin it is meant to provide.
+func requireMultiLabelDomain(backend, field, d string) error {
+	labels := strings.Split(strings.TrimSuffix(d, "."), ".")
+	if len(labels) < 2 || slices.Contains(labels, "") {
+		return fmt.Errorf("ldap[%s]: %s %q must have at least two labels (for example corp.example.com), "+
+			"not a bare TLD or empty label: a bound that broad would trust every host under it", backend, field, d)
 	}
 	return nil
 }

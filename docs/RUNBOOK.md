@@ -1003,7 +1003,7 @@ is not under `corp.example.com`). Other targets are dropped with a
 Note that the AD-style `dc._msdcs.corp.example.com` domain publishes targets such as
 `dc1.corp.example.com`, which are not under `dc._msdcs.corp.example.com`: list the domain the
 hosts really live in with `srv.allowed_target_domains: [corp.example.com]`. When
-that list is set it replaces `srv.domain` as the bound. Always set `tls.ca_file`
+that list is set it replaces `srv.domain` as the bound. Whichever domain is the bound (`srv.domain`, or each `allowed_target_domains` entry) must have at least two labels: a bare `com` or `corp` would trust every host under it and is refused at config load. Always set `tls.ca_file`
 on an `srv:` backend that uses TLS; without it the system's public CAs vouch for
 the directory's identity and Cerberus warns at startup (`config.ldap.srv_system_roots`).
 A `url:` must use the lower-case scheme `ldap://` or `ldaps://`; anything else,

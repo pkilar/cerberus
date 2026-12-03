@@ -281,6 +281,8 @@ observability_http:
 #       # closed. If the directory hosts live in another domain (AD's
 #       # dc._msdcs.<domain> records point at dc1.<domain>), list it here. When
 #       # set this REPLACES the domain above as the bound.
+#       # The bound (this domain, or each entry here) needs at least two labels;
+#       # a bare TLD such as `com` or `corp` is refused.
 #       # allowed_target_domains: [corp.example.com]
 #     # AD SRV records are on port 389, so choose how to encrypt:
 #     #   starttls -> plaintext dial then upgrade; ldaps -> implicit TLS;
