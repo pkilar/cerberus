@@ -275,6 +275,15 @@ observability_http:
 #       # service: ldap                 # default
 #       # proto: tcp                    # default
 #       # cache_ttl: 30s                # SRV lookup cache; default 30s, cap 10m
+#       # DNS picks the discovered hosts, so a target is used only if it is the
+#       # domain above or a subdomain of it; others are dropped with a
+#       # ldap.srv.target_rejected warning, and with none left the backend fails
+#       # closed. If the directory hosts live in another domain (AD's
+#       # dc._msdcs.<domain> records point at dc1.<domain>), list it here. When
+#       # set this REPLACES the domain above as the bound.
+#       # The bound (this domain, or each entry here) needs at least two labels;
+#       # a bare TLD such as `com` or `corp` is refused.
+#       # allowed_target_domains: [corp.example.com]
 #     # AD SRV records are on port 389, so choose how to encrypt:
 #     #   starttls -> plaintext dial then upgrade; ldaps -> implicit TLS;
 #     #   none -> plaintext (warned at startup against a non-loopback domain).
@@ -285,6 +294,8 @@ observability_http:
 #     user_base_dn: "DC=corp,DC=example"
 #     user_filter: "(sAMAccountName=%s)"
 #     tls:
+#       # Strongly recommended for srv: without ca_file the system's public CAs
+#       # vouch for the directory's identity (warned at startup).
 #       ca_file: /etc/cerberus/ldap-ca.pem
 
 groups:

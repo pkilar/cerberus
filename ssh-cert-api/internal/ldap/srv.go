@@ -2,6 +2,7 @@ package ldap
 
 import (
 	"context"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"slices"
@@ -101,4 +102,43 @@ func weightedShuffle(recs []*net.SRV, intn func(int) int) []*net.SRV {
 		remaining = slices.Delete(remaining, pick, pick+1)
 	}
 	return out
+}
+
+// hostUnderDomain reports whether host is domain or a subdomain of it. Both are
+// compared case-insensitively with one trailing dot ignored, and a match needs
+// a dot boundary: "evilcorp.example.com" is not under "corp.example.com". A
+// host with an empty label (leading dot, "..") never matches.
+func hostUnderDomain(host, domain string) bool {
+	h, d := normalizeDNSName(host), normalizeDNSName(domain)
+	if h == "" || d == "" || strings.HasPrefix(h, ".") || strings.Contains(h, "..") || strings.HasSuffix(h, ".") {
+		return false
+	}
+	return h == d || strings.HasSuffix(h, "."+d)
+}
+
+// normalizeDNSName lower-cases name and drops a single trailing dot.
+func normalizeDNSName(name string) string {
+	return strings.TrimSuffix(strings.ToLower(name), ".")
+}
+
+// filterSRVRecords keeps only the records whose Target lies under one of
+// domains. DNS chooses SRV targets, and the TLS server name follows the target,
+// so an unfiltered answer lets whoever can forge it pick the identity the
+// directory connection is verified against: a host holding a publicly trusted
+// certificate for its own name would pass verification when no ca_file pins the
+// directory CA. The "." target (RFC 2782 "service unavailable") is kept so
+// rfc2782Order still treats it as such. Each rejected target is logged.
+func filterSRVRecords(backend string, recs []*net.SRV, domains []string) []*net.SRV {
+	kept := make([]*net.SRV, 0, len(recs))
+	for _, r := range recs {
+		if r.Target == "." || slices.ContainsFunc(domains, func(d string) bool { return hostUnderDomain(r.Target, d) }) {
+			kept = append(kept, r)
+			continue
+		}
+		slog.Warn("ldap.srv.target_rejected",
+			"backend", backend,
+			"target", r.Target,
+			"domain", strings.Join(domains, ","))
+	}
+	return kept
 }
