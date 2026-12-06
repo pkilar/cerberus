@@ -15,6 +15,8 @@ const (
 	outcomeInvalidBody          = "invalid_body"
 	outcomeTooLarge             = "too_large"
 	outcomeMissingKey           = "missing_key"
+	outcomeInvalidKey           = "invalid_key"
+	outcomeKeyNotApproved       = "key_not_approved"
 	outcomeMissingPrincipals    = "missing_principals"
 	outcomeAuthzError           = "authz_error"
 	outcomeNoAuth               = "no_auth"
