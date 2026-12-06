@@ -58,7 +58,7 @@ test-coverage:
 # Convenience target to generate self-signed TLS certs for local development
 tls-certs:
 	@echo "Generating self-signed TLS certificates (cert.pem, key.pem)..."
-	@go run $$(go env GOROOT)/src/crypto/tls/generate_cert.go --host localhost
+	@go run $$(go env GOROOT)/src/crypto/tls/generate_cert.go --host localhost --ecdsa-curve P384
 
 # Ensure targets are always run, even if a file with the same name exists
 .PHONY: all build clean run test test-coverage tls-certs
