@@ -480,6 +480,75 @@ exit 0
 # Changelog
 # ---------------------------------------------------------------------------
 %changelog
+* Sun Dec 06 2026 Paul Kilar <pkilar@gmail.com> - 0.18.0-1
+- Cerberus now holds every key it handles to the CNSA 1.0 set, following the
+  NSA's December 2026 advisory "Immediate Actions to Push Toward Post-Quantum"
+  (PP-26-4956), which lists EdDSA and every elliptic curve other than P-384 and
+  P-521 as not approved, and OpenSSH's switch of ssh-keygen's default key type
+  to ECDSA P-384. The HTTPS API moves to a post-quantum hybrid key exchange.
+  Minor rather than patch: user keys that 0.17.0 certified are refused, some TLS
+  clients can no longer connect, and code that runs inside the enclave changed,
+  so the EIF has to be rebuilt and its PCR0 changes. Read the upgrade notes
+  before upgrading. The enclave protocol, the configuration file and the Go
+  toolchain (1.27.4) are unchanged.
+- Upgrade: rebuild the EIF from this release. Where the KMS key policy is
+  conditioned on PCR0, update it to the new PCR0 (pcr-manifest-<arch>.json)
+  BEFORE the new EIF is deployed.
+- Upgrade: only ECDSA P-384, ECDSA P-521 and RSA keys of at least 3072 bits are
+  certified. Ed25519, ECDSA P-256, RSA below 3072 bits and FIDO security keys
+  (sk-ecdsa-sha2-nistp256@openssh.com, sk-ssh-ed25519@openssh.com) are refused
+  with a 400 that names the key and how to make a new one. cssh users on the
+  default key get a P-384 key on first use (see cssh below). Anyone who sets
+  CSSH_PUBKEY to an older key, or calls /sign directly with one, needs a new
+  key: ssh-keygen -t ecdsa -b 384. Nothing changes on the sshd side, which
+  trusts the CA, not the user key.
+- Upgrade: the HTTPS listener offers only SecP384r1MLKEM1024 (ML-KEM-1024 with
+  P-384) and P-384 for key exchange, and under TLS 1.2 only the ECDHE
+  AES-256-GCM-SHA384 suites. A client that offers only X25519 or P-256, or only
+  AES-128 or ChaCha20 under TLS 1.2, fails the handshake. Go's default client,
+  current curl/OpenSSL and browsers connect. The plain-HTTP observability
+  listener is unaffected.
+- Upgrade: an existing CA key outside CNSA 1.0 (make encrypt-ca-key generated
+  Ed25519 until now) keeps working, with a warning at every load. "Rotating the
+  CA key to ECDSA P-384" in docs/RUNBOOK.md replaces it, with an overlap period
+  in which sshd trusts both CAs.
+- Key policy: a new root package, keypolicy, holds the CNSA 1.0 set. The API and
+  the enclave run the same keypolicy.ParseUserKey on the same request string, so
+  they cannot disagree, and the enclave's verdict is the one that counts. A key
+  must be one authorized_keys line of type ecdsa-sha2-nistp384,
+  ecdsa-sha2-nistp521 or ssh-rsa, without options or trailing data; a
+  certificate sent as a key is refused.
+- API:
+  - /sign checks the key before authorization and answers 400 "Invalid SSH key"
+    for input that is not one bare key (metric outcome invalid_key), or 400 "SSH
+    key not accepted: ..." for an unapproved key (outcome key_not_approved,
+    logged at Info as sign.key.not_approved with the principal, the key type and
+    the remote address). Both used to come back from the enclave as a 500.
+  - startup.tls_cert.not_approved (Warn) when the TLS certificate's key is
+    outside CNSA 1.0. It is a warning only: the certificate is the operator's.
+  - make -C ssh-cert-api tls-certs makes a P-384 certificate.
+- Signer:
+  - loadkey.ca_key.not_approved (Warn) at every load of a CA key outside
+    CNSA 1.0.
+  - make encrypt-ca-key generates an ECDSA P-384 CA key (was Ed25519).
+  - The attestation key stays RSA-2048: RSAES_OAEP_SHA_256 is the only recipient
+    algorithm KMS offers, and AWS does not document which key sizes it accepts.
+    KMS-8 in docs/THREAT-MODEL.md records the harvest-now-decrypt-later risk
+    this leaves.
+- cssh: the default key is ~/.ssh/id_ecdsa, generated as ECDSA P-384 when
+  missing. An existing key is never changed, so a user whose only key was
+  ~/.ssh/id_ed25519 gets a new P-384 key at the new path on first use, and a
+  certificate for it.
+- cerberus-stress generates ECDSA P-384 keys.
+- Dependencies in ssh-cert-api and ssh-cert-signer: aws-sdk-go-v2 1.48.0 ->
+  1.49.0, config 1.33.21 -> 1.33.26 and service/kms 1.63.0 -> 1.63.3.
+  golang.org/x/crypto becomes a direct requirement of ssh-cert-api.
+- docs/RUNBOOK.md (CA rotation, events, metric outcomes, troubleshooting),
+  docs/THREAT-MODEL.md (SIGN-6 and EDGE-9 updated; KMS-8, SIGN-11 and EDGE-11
+  added), docs/kms-attestation-policy.md and docs/cssh.md follow.
+- govulncheck reports no vulnerabilities in any module.
+- Not yet verified on a Nitro host: a key load and signing end to end with an
+  ECDSA P-384 CA key.
 * Thu Dec 03 2026 Paul Kilar <pkilar@gmail.com> - 0.17.0-1
 - This release fixes the 21 findings of a security review of the whole codebase:
   7 rated Must, 9 Should and 5 Consider. Minor rather than patch: code that runs
