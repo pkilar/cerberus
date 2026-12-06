@@ -81,6 +81,7 @@ listen: ""
 
 # Location of the TLS certificate and key, defaults are "cert.pem", "key.pem" in the same folder as the binary
 # For local dev, generate self-signed certs: go run $(go env GOROOT)/src/crypto/tls/generate_cert.go --host localhost
+# The certificate key should be ECDSA P-384/P-521 or RSA >= 3072 bits; any other key logs startup.tls_cert.not_approved (warning only).
 tls_cert: ""
 tls_key: ""
 

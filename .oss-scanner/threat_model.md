@@ -48,7 +48,7 @@ Certificate contents:
 - `*` and empty principals are never issued. A certificate has at most 100 principals.
 - Validity is greater than 0 and at most 24 hours (`messages.MaxValidity`). Both the API and the enclave enforce this.
 - Only user certificates are issued. Serials and nonces come from `crypto/rand`.
-- The submitted public key must be a bare key: RSA of at least 2048 bits, ECDSA P-256, P-384 or P-521, or Ed25519.
+- The submitted public key must be a bare key: ECDSA P-384, ECDSA P-521, or RSA of at least 3072 bits (CNSA 1.0, `keypolicy` package); Ed25519, ECDSA P-256, RSA below 3072 bits and FIDO security keys are refused.
 
 CA key:
 - The CA private key never leaves enclave memory.

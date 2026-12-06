@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pkilar/cerberus/keypolicy"
 	"github.com/pkilar/cerberus/messages"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/auth"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/authz"
@@ -292,6 +293,26 @@ func (s *Server) handleSignRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	principal := user.Username + "@" + user.Realm
+
+	// The same keypolicy.ParseUserKey the enclave runs, on the same string, so
+	// the two cannot disagree. The enclave's refusal is the one that counts, but
+	// it reaches the user only as a generic 500; this one says why. A key
+	// outside CNSA 1.0 is logged so operators can see who still sends one.
+	if _, err := keypolicy.ParseUserKey(req.SSHKey); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		if nae, ok := errors.AsType[*keypolicy.NotApprovedError](err); ok {
+			outcome = outcomeKeyNotApproved
+			slog.Info("sign.key.not_approved", "principal", principal, "key", nae.Key, "remote_addr", r.RemoteAddr)
+			_ = json.NewEncoder(w).Encode(messages.SigningResponse{
+				Error: "SSH key not accepted: " + nae.Error() + ". Generate one with: ssh-keygen -t ecdsa -b 384",
+			})
+			return
+		}
+		outcome = outcomeInvalidKey
+		_ = json.NewEncoder(w).Encode(messages.SigningResponse{Error: "Invalid SSH key"})
+		return
+	}
 
 	// Three request shapes, mutually exclusive: an explicit principals list,
 	// all_principals (every principal in the user's first group), or

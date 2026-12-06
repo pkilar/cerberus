@@ -7,11 +7,13 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/pkilar/cerberus/keypolicy"
 	"github.com/pkilar/cerberus/messages"
 
 	"golang.org/x/crypto/ssh"
@@ -23,8 +25,16 @@ import (
 // real CI time for no extra coverage. sync.OnceValue gives us "generated
 // once per process, deterministically reused".
 var (
-	cachedCAKey   = sync.OnceValue(func() *rsa.PrivateKey { return mustGenRSA(2048) })
-	cachedUserKey = sync.OnceValue(func() *rsa.PrivateKey { return mustGenRSA(2048) })
+	cachedCAKey = sync.OnceValue(func() *rsa.PrivateKey { return mustGenRSA(2048) })
+	// The user key must pass keypolicy (CNSA 1.0): ECDSA P-384 is the type cssh
+	// generates, and it is cheap enough that caching is only for symmetry.
+	cachedUserKey = sync.OnceValue(func() *ecdsa.PrivateKey {
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			panic(err) // process-local fixture; failure here means rand.Reader is broken
+		}
+		return k
+	})
 )
 
 func mustGenRSA(bits int) *rsa.PrivateKey {
@@ -273,7 +283,7 @@ func TestSignPublicKey(t *testing.T) {
 
 				if response != nil && response.SignedKey != "" {
 					// Verify the signed key format
-					if !strings.Contains(response.SignedKey, "ssh-rsa-cert-v01@openssh.com") {
+					if !strings.Contains(response.SignedKey, ssh.CertAlgoECDSA384v01) {
 						t.Error("signed key should contain certificate type identifier")
 					}
 
@@ -532,11 +542,12 @@ func ed25519AuthorizedKey(t *testing.T) string {
 	return sshAuthorizedKey(t, pub)
 }
 
-// TestSignPublicKey_KeyAlgorithmAllowlist exercises validatePublicKey's
-// security contract directly: weak RSA is refused, while RSA-2048+, the ECDSA
-// NIST-curve allowlist, and Ed25519 are accepted. Without this a regression
-// dropping the BitLen check or widening the type switch would weaken the CA
-// with no functional symptom.
+// TestSignPublicKey_KeyAlgorithmAllowlist pins the enclave to the CNSA 1.0
+// set end to end (keypolicy has the exhaustive table): ECDSA P-384/P-521 and
+// RSA-3072+ are certified; Ed25519, P-256 and RSA below 3072 bits are refused
+// inside the enclave whatever the host let through. Without this a regression
+// that stopped calling keypolicy would weaken the CA with no functional
+// symptom.
 func TestSignPublicKey_KeyAlgorithmAllowlist(t *testing.T) {
 	t.Parallel()
 	signer := createTestSigner(t)
@@ -544,13 +555,14 @@ func TestSignPublicKey_KeyAlgorithmAllowlist(t *testing.T) {
 	tests := []struct {
 		name    string
 		sshKey  string
-		wantErr string // empty == expect success
+		wantErr string // NotApprovedError.Key; empty == expect success
 	}{
-		{"rsa-1024 rejected", rsaAuthorizedKey(t, 1024), "RSA key too small"},
-		{"rsa-2048 accepted", rsaAuthorizedKey(t, 2048), ""},
-		{"ecdsa-p256 accepted", ecdsaAuthorizedKey(t, elliptic.P256()), ""},
+		{"rsa-2048 rejected", rsaAuthorizedKey(t, 2048), "RSA-2048"},
+		{"rsa-3072 accepted", rsaAuthorizedKey(t, 3072), ""},
+		{"ecdsa-p256 rejected", ecdsaAuthorizedKey(t, elliptic.P256()), ssh.KeyAlgoECDSA256},
 		{"ecdsa-p384 accepted", ecdsaAuthorizedKey(t, elliptic.P384()), ""},
-		{"ed25519 accepted", ed25519AuthorizedKey(t), ""},
+		{"ecdsa-p521 accepted", ecdsaAuthorizedKey(t, elliptic.P521()), ""},
+		{"ed25519 rejected", ed25519AuthorizedKey(t), ssh.KeyAlgoED25519},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -559,8 +571,9 @@ func TestSignPublicKey_KeyAlgorithmAllowlist(t *testing.T) {
 				SSHKey: tt.sshKey, KeyID: "algo-test", Principals: []string{"u1"}, Validity: "1h",
 			})
 			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("got err=%v, want containing %q", err, tt.wantErr)
+				nae, ok := errors.AsType[*keypolicy.NotApprovedError](err)
+				if !ok || nae.Key != tt.wantErr {
+					t.Fatalf("got err=%v, want keypolicy.NotApprovedError{Key: %q}", err, tt.wantErr)
 				}
 				if resp != nil {
 					t.Error("expected nil response on rejection")
@@ -578,8 +591,8 @@ func TestSignPublicKey_KeyAlgorithmAllowlist(t *testing.T) {
 }
 
 // TestSignPublicKey_RejectsCertificateAsKey verifies that feeding a previously
-// issued certificate back in as the public key is refused (it is not an
-// ssh.CryptoPublicKey), rather than re-certified.
+// issued certificate back in as the public key is refused (a certificate is
+// not an approved key type), rather than re-certified.
 func TestSignPublicKey_RejectsCertificateAsKey(t *testing.T) {
 	t.Parallel()
 	signer := createTestSigner(t)
@@ -592,8 +605,8 @@ func TestSignPublicKey_RejectsCertificateAsKey(t *testing.T) {
 	_, err = SignPublicKey(t.Context(), signer, messages.EnclaveSigningRequest{
 		SSHKey: seed.SignedKey, KeyID: "recert", Principals: []string{"u1"}, Validity: "1h",
 	})
-	if err == nil || !strings.Contains(err.Error(), "unsupported public key wrapper") {
-		t.Fatalf("got err=%v, want 'unsupported public key wrapper'", err)
+	if _, ok := errors.AsType[*keypolicy.NotApprovedError](err); !ok {
+		t.Fatalf("got err=%v, want a keypolicy.NotApprovedError", err)
 	}
 }
 

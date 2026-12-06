@@ -62,10 +62,10 @@ test_existing_key_directory_keeps_its_mode() {
     setup
     mint_cert "$SERVER_CERT" 401
     mkdir "$SANDBOX/shared" && chmod 755 "$SANDBOX/shared" || fail "could not stage the directory"
-    CSSH_PUBKEY="$SANDBOX/shared/id_ed25519.pub"
+    CSSH_PUBKEY="$SANDBOX/shared/id_ecdsa.pub"
     run_cssh --sign-only host
     assert_ok
-    [ -s "$SANDBOX/shared/id_ed25519.pub" ] || fail "no key was generated"
+    [ -s "$SANDBOX/shared/id_ecdsa.pub" ] || fail "no key was generated"
     [ "$(mode_of "$SANDBOX/shared")" = 755 ] || fail "pre-existing directory is now mode $(mode_of "$SANDBOX/shared")"
 }
 
@@ -75,10 +75,10 @@ test_current_directory_keeps_its_mode() {
     mint_cert "$SERVER_CERT" 402
     mkdir "$SANDBOX/work" && chmod 755 "$SANDBOX/work" || fail "could not stage the directory"
     cd "$SANDBOX/work" || fail "cd failed"
-    CSSH_PUBKEY="id_ed25519.pub"
+    CSSH_PUBKEY="id_ecdsa.pub"
     run_cssh --sign-only host
     assert_ok
-    [ -s "id_ed25519.pub" ] || fail "no key was generated"
+    [ -s "id_ecdsa.pub" ] || fail "no key was generated"
     [ "$(mode_of "$SANDBOX/work")" = 755 ] || fail "current directory is now mode $(mode_of "$SANDBOX/work")"
 }
 
@@ -86,11 +86,30 @@ test_current_directory_keeps_its_mode() {
 test_created_key_directory_is_private() {
     setup
     mint_cert "$SERVER_CERT" 403
-    CSSH_PUBKEY="$SANDBOX/newdir/id_ed25519.pub"
+    CSSH_PUBKEY="$SANDBOX/newdir/id_ecdsa.pub"
     run_cssh --sign-only host
     assert_ok
-    [ -s "$SANDBOX/newdir/id_ed25519.pub" ] || fail "no key was generated"
+    [ -s "$SANDBOX/newdir/id_ecdsa.pub" ] || fail "no key was generated"
     [ "$(mode_of "$SANDBOX/newdir")" = 700 ] || fail "created directory is mode $(mode_of "$SANDBOX/newdir"), want 700"
+}
+
+# With no key at the default path, cssh generates an ECDSA P-384 key at
+# ~/.ssh/id_ecdsa (CNSA 1.0), never ed25519.
+test_autogen_creates_ecdsa_p384_at_default_path() {
+    setup
+    mint_cert "$SERVER_CERT" 404
+    rm -f "$SANDBOX/.ssh/"id_*
+    unset CSSH_PUBKEY
+    run_cssh --sign-only host
+    assert_ok
+    [ -s "$SANDBOX/.ssh/id_ecdsa" ] && [ -s "$SANDBOX/.ssh/id_ecdsa.pub" ] || fail "no ~/.ssh/id_ecdsa was generated"
+    [ ! -e "$SANDBOX/.ssh/id_ed25519" ] || fail "an ed25519 key was generated"
+    local info
+    info=$("$REAL_SSH_KEYGEN" -l -f "$SANDBOX/.ssh/id_ecdsa.pub") || fail "ssh-keygen -l failed"
+    case "$info" in
+        "384 "*"(ECDSA)") ;;
+        *) fail "generated key is not ECDSA P-384: $info" ;;
+    esac
 }
 
 run_tests \
@@ -101,4 +120,5 @@ run_tests \
     test_option_with_value_still_parses \
     test_existing_key_directory_keeps_its_mode \
     test_current_directory_keeps_its_mode \
-    test_created_key_directory_is_private
+    test_created_key_directory_is_private \
+    test_autogen_creates_ecdsa_p384_at_default_path

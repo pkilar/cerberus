@@ -7,6 +7,8 @@ package cerberus
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -20,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pkilar/cerberus/keypolicy"
 	"github.com/pkilar/cerberus/messages"
 
 	"golang.org/x/crypto/ssh"
@@ -125,9 +128,11 @@ func (s *MockVSockServer) handleConnection(conn net.Conn) {
 }
 
 func (s *MockVSockServer) signPublicKey(req messages.EnclaveSigningRequest) (string, error) {
-	publicKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(req.SSHKey))
+	// The same check the real enclave runs, so a key it would refuse cannot
+	// pass here.
+	publicKey, err := keypolicy.ParseUserKey(req.SSHKey)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse public key: %w", err)
+		return "", fmt.Errorf("rejected public key: %w", err)
 	}
 
 	validityDuration, err := time.ParseDuration(req.Validity)
@@ -293,7 +298,7 @@ func TestIntegration_EndToEndSigning(t *testing.T) {
 	mockServer := startMockEnclave(t)
 
 	// Create test public key
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	privateKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatalf("failed to generate test key: %v", err)
 	}
@@ -380,7 +385,7 @@ func TestIntegration_ConcurrentSigning(t *testing.T) {
 
 	addr := startMockEnclave(t).Addr()
 
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	privateKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		t.Fatalf("failed to generate key: %v", err)
 	}

@@ -138,7 +138,7 @@ test-coverage:
 #    already present. Regenerating would mint a DIFFERENT CA and force a
 #    re-distribution of ca_key.pub to every SSH server that trusts it. Rotation
 #    is deliberate: remove the old material first with `make clean-ca-key`.
-# 2. Generate a new ed25519 SSH CA private key.
+# 2. Generate a new ECDSA P-384 SSH CA private key (CNSA 1.0; see keypolicy).
 # 3. Encrypt it with the specified KMS key -> ca_key.enc.
 # 4. Securely delete the plaintext private key (shred, falling back to rm).
 # The public half (ca_key.pub) is kept: it is distributed to SSH servers for
@@ -188,7 +188,7 @@ encrypt-ca-key:
 		echo "         Linux host with /dev/shm (tmpfs) for CA key generation."; \
 		echo "Generating SSH CA private key..."; \
 	fi; \
-	ssh-keygen -t ed25519 -f "$$work/ca_key" -N "" -C "SSH CA Key for Nitro Enclave"; \
+	ssh-keygen -t ecdsa -b 384 -f "$$work/ca_key" -N "" -C "SSH CA Key for Nitro Enclave"; \
 	echo "Encrypting CA private key with KMS..."; \
 	b64=$$(aws kms encrypt --key-id $(KMS_KEY_ARN) --plaintext "fileb://$$work/ca_key" --output text --query CiphertextBlob) || { \
 		echo "ERROR: KMS encrypt failed. Fix credentials/region/kms:Encrypt and re-run."; \

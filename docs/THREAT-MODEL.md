@@ -65,7 +65,7 @@ pipeline.
 
 ## 4. Assets
 
-- CA Ed25519 private key — lives only in enclave memory as an `ssh.Signer` after load
+- CA private key (ECDSA P-384 by default since the CNSA 1.0 key policy; a deployment may still hold an Ed25519 or other CA key, which loads with a `loadkey.ca_key.not_approved` warning) — lives only in enclave memory as an `ssh.Signer` after load
 - KMS-encrypted CA key ciphertext (`ca_key.enc`, baked into the EIF, read on startup)
 - NSM attestation RSA-2048 ephemeral keypair (single-use: replaced after every `DecryptCMSEnvelope` call; decrypts the CMS envelope)
 - `CiphertextForRecipient` (CMS envelope relayed over VSOCK; only the enclave's attestation key opens it)
@@ -105,14 +105,14 @@ issuance · **LOG** = logging/secrets · **SC** = supply chain/deploy.
 
 ## 6. Executive summary
 
-83 threats were identified across 9 trust-boundary domains:
+86 threats were identified across 9 trust-boundary domains:
 
 | Severity | Count |
 |---|---|
 | Critical | 1 |
 | High | 30 |
-| Medium | 39 |
-| Low | 13 |
+| Medium | 40 |
+| Low | 15 |
 
 **The single Critical (`KMS-1`) and its siblings `KMS-2`/`SC-4` are not code defects — they are the load-bearing
 *deployment* control.** Because the change is host-mediated, the host holds the KMS-encrypted CA key *and*
@@ -132,7 +132,7 @@ first-alphabetical-group authorization rule (`AUTHZ-1`); (e) the optional OIDC b
 (`OIDC-1` algorithm confusion, `OIDC-2` issuer/JWKS trust), contained in code by the asymmetric-only signing
 allowlist (rejecting `none`/HS* at config load and at verification) and mandatory verified TLS to the IdP.
 
-## 7. Threat register (all 83)
+## 7. Threat register (all 86)
 
 | ID | Sev | DREAD | STRIDE | Title |
 |---|---|---|---|---|
@@ -189,6 +189,8 @@ allowlist (rejecting `none`/HS* at config load and at verification) and mandator
 | `SC-10` | Medium | 5.4 | TI | CA_PUBLIC_KEY_PATH pin is baked into packaged EIFs by default but is code-level opt-in; a hand-built or opted-out EIF runs unpinned with a warn-only log |
 | `AUTHZ-3` | Medium | 5.2 | ES | LDAP filter injection via Kerberos principal UID component |
 | `KMS-6` | Medium | 5.2 | I | CA key plaintext retained in memory after parse — insufficient zeroing |
+| `KMS-8` | Medium | 5.2 | I | Harvest-now-decrypt-later on `CiphertextForRecipient` (AES-256-CBC content, RSA-2048 key transport) | Attestation key is single-use (`VSOCK-7`), so each envelope is bound to one key; but the envelope reaches the host over KMS's HTTPS endpoint, sits in host memory and crosses VSOCK, so a host-side recording is enough. **No code fix**: KMS `RecipientInfo` allows only `RSAES_OAEP_SHA_256`, AWS does not document which RSA sizes it accepts for the attestation key, and there is no ML-KEM recipient option. Mitigate by rotating the CA, limiting who can capture the host's memory or its KMS responses, and revisiting when KMS offers a post-quantum recipient. Raising the key to 3072/4096 needs a live-KMS test first |
+| `KMS-8` | Medium | 5.2 | I | Harvest-now-decrypt-later: `CiphertextForRecipient` is wrapped to an RSA-2048 attestation key, so a recorded envelope exposes the CA key once RSA-2048 is broken |
 | `SC-2` | Medium | 5.2 | TE | govulncheck and gosec installed at @latest in CI — build-gating tools can be trojanized |
 | `SC-5` | Medium | 5.2 | TR | Arch-less EIF path operator copy step has no integrity verification before enclave launch |
 | `SC-7` | Medium | 5.2 | TE | GitHub Actions pinned by semver tag (not SHA) for checkout, setup-go, golangci-lint-action |
@@ -220,6 +222,8 @@ allowlist (rejecting `none`/HS* at config load and at verification) and mandator
 | `AUTHZ-15` | Low | 2.8 | I | Authenticated `GET /policy` discloses a policy-change signal (SHA-256 of groups/strip_realms/self_principal) to any authenticated principal and is exempt from the per-principal sign limiter |
 | `AUTHZ-16` | Low | 3.0 | E | A group's `$self` mapping mints a certificate for the caller's own uid without the caller invoking the self-service path, so group membership plus a mapping — not `self_principal: true` — is what triggers uid issuance |
 | `SIGN-10` | Low | 2.4 | TR | Serial number collision — non-unique serials reduce revocation precision |
+| `SIGN-11` | Low | 3.0 | S | No post-quantum certificate signature: CA signs with ECDSA P-384 (CNSA 1.0), not ML-DSA-87 (CNSA 2.0) |
+| `EDGE-11` | Low | 3.0 | I | Cryptography Cerberus does not choose: TLS 1.3 cipher suites (Go cannot restrict them), OIDC token signature algorithms (IdP) and Kerberos enctypes (KDC) |
 
 ## 8. Detailed findings — Critical & High
 
@@ -439,8 +443,8 @@ This surface exists only when the optional `oauth:` block is enabled; when disab
 **High** · DREAD 6.8 · STRIDE: Tampering, Spoofing
 
 - **Attack:** An attacker submits a public key that is cryptographically too weak (RSA-1024), uses an unsupported algorithm (DSA, raw legacy RSA1), or is structurally malformed to trigger a panic or unexpected code path in ssh.ParseAuthorizedKey. A previously-issued certificate submitted as the public key input would result in a 'cert of a cert' — escalating its trust lifetime if the enclave signed it.
-- **Existing controls:** validatePublicKey (sign-public-key.go:217-248): RSA keys below 2048 bits are rejected (lines 229-231, minRSAKeyBits=2048); ECDSA keys are allowlisted to P-256/P-384/P-521 only (lines 237-239); Ed25519 is accepted unconditionally (line 243); any other type falls to the default error branch (line 246). An 8192-bit RSA upper bound is enforced by x/crypto's ssh.ParseAuthorizedKey upstream ('ssh: rsa modulus too large'), documented in the comment at lines 225-228. Re-certification of a cert is blocked because *ssh.Certificate does not implement ssh.CryptoPublicKey, causing the type assertion at line 219 to fail with 'unsupported public key wrapper'; tested in TestSignPublicKey_RejectsCertificateAsKey (sign-public-key_test.go:583-598). Prefix options and trailing data are rejected at lines 60-65.
-- **Residual risk:** The allowlist is tightly specified. The principal residual risk is that x/crypto adds a new key type (e.g., sk-ecdsa-sha2-nistp256, FIDO2 security keys) that passes ParseAuthorizedKey but falls through to the default error branch — resulting in an uninformative rejection rather than a signed cert, which is the safe failure mode. No key-weakening residual.
+- **Existing controls:** The CNSA 1.0 key policy (`keypolicy.ParseUserKey`, root package `keypolicy`) is the single policy for user keys and runs twice on the same string: in the API before authorization (400 `Invalid SSH key` or `SSH key not accepted`, metric outcomes `invalid_key`/`key_not_approved`, log `sign.key.not_approved`) and in the enclave, whose verdict is authoritative. It accepts exactly one `authorized_keys` line with no options and no trailing data, of type ecdsa-sha2-nistp384, ecdsa-sha2-nistp521 or ssh-rsa of at least 3072 bits. Ed25519, ECDSA P-256, RSA below 3072 bits, FIDO security keys (`sk-*`), certificates fed back as keys and any other type are refused. An 8192-bit RSA upper bound is enforced by x/crypto's ssh.ParseAuthorizedKey upstream ('ssh: rsa modulus too large'), documented in the comment at lines 225-228. Re-certification of a cert is blocked because *ssh.Certificate does not implement ssh.CryptoPublicKey, causing the type assertion at line 219 to fail with 'unsupported public key wrapper'; tested in TestSignPublicKey_RejectsCertificateAsKey (sign-public-key_test.go:583-598). Prefix options and trailing data are rejected at lines 60-65.
+- **Residual risk:** The allowlist is tightly specified and now applies the NSA's CNSA 1.0 floor (the December 2026 advisory "Immediate Actions to Push Toward Post-Quantum", PP-26-4956). The principal residual risk is that x/crypto adds a new key type that passes ParseAuthorizedKey but is not on the type allowlist — resulting in a rejection rather than a signed cert, which is the safe failure mode. The policy covers keys Cerberus handles; the CA key outside CNSA 1.0 still loads (refusing would break every deployment on upgrade) and only warns, see `SIGN-11`. No key-weakening residual.
 - **DREAD:** Damage 7 · Reproducibility 7 · Exploitability 6 · Affected 7 · Discoverability 7
 
 #### `SIGN-1` — Forged or over-broad ValidPrincipals via compromised host
@@ -558,7 +562,7 @@ This surface exists only when the optional `oauth:` block is enabled; when disab
 | `DOS-6` | Medium | 4.4 | D | HealthMonitor probe stuck on VSOCK steals one enclave slot | 2s probe timeout `health.go:81-82` with cancel-on-context teardown |
 | `LOG-7` | Medium | 4.2 | I | Kerberos auth.failed logs propagate gokrb5 error detail | Explicit guard never logs token bytes `kerberos.go:99-101` (even truncated) |
 | `EDGE-7` | Medium | 4 | SR | NegTokenResp accepted where NegTokenInit required | `parseSPNEGOAPReq` checks `st.Init`, returns `errNotNegTokenInit` `kerberos.go:156-157` |
-| `EDGE-9` | Medium | 4 | E | TLS 1.2 CBC-mode downgrade via misconfiguration | `MinVersion: TLS12` + AEAD-only `CipherSuites` hard-coded `main.go:209-219` |
+| `EDGE-9` | Medium | 4 | E | TLS 1.2 CBC-mode downgrade via misconfiguration | `MinVersion: TLS12` + `CipherSuites` limited to `TLS_ECDHE_{ECDSA,RSA}_WITH_AES_256_GCM_SHA384` and `CurvePreferences` limited to `SecP384r1MLKEM1024`/P-384, hard-coded in `serverTLSConfig` (`tlsconfig.go`) |
 | `LOG-5` | Medium | 4 | I | parser_panic log exposes input_len of adversarial CMS envelope | Raw bytes never logged; only `"input_len"` count `attestation.go:127-130` |
 | `LOG-6` | Medium | 4 | I | Enclave error strings propagate verbatim to host logs | HTTP client receives only generic "Signing failed" `server.go:304`; raw enclave error not forwarded to caller |
 | `DOS-7` | Low | 3.8 | D | Per-principal rate-limiter map grows unboundedly | Idle entries are evicted: an entry unused for at least the time to refill an empty bucket (`burst/rps`, floor 1m) is dropped by a sweep amortized inside `allow` (no goroutine, `ratelimit.go`), so eviction never changes what is allowed and memory tracks recently active principals. The principal key now derives from the ticket (`EDGE-10`), so a client can no longer mint keys by forging realms. A non-refilling bucket (`RATE_LIMIT_RPS<=0`) is never evicted |
@@ -574,6 +578,8 @@ This surface exists only when the optional `oauth:` block is enabled; when disab
 | `AUTHZ-15` | Low | 2.8 | I | `GET /policy` discloses a policy-change signal to any authenticated principal; exempt from the sign limiter | Behind the same `authMiddleware` as `/sign` (only `/health` and `/metrics` bypass it); the digest covers no secret-derived fields: it hashes groups, strip_realms, self_principal and an explicit view of the OIDC claim settings and LDAP routing fields, never keytab, TLS, bind or CA settings (`config.PolicyFingerprint`, `TestPolicyFingerprint_ViewFieldsAreDeliberate`); the handler is a constant JSON write with no enclave or directory I/O, so an authenticated flood costs the same as any rejected `/sign`; `TestPolicy_RequiresAuth`, `TestPolicy_NotSubjectToSignRateLimit` |
 | `AUTHZ-16` | Low | 3.0 | E | A group's `$self` mapping issues the caller's own uid without an explicit self-service request | Resolution runs through the same `selfEligibleUID` gate as the self path (`self_principal.enabled`, `realms` allowlist, `deny` list), so no uid is issuable that `self_principal: true` could not already obtain; a group using `$self` with the block disabled is refused at config load (`config.Validate`); `$self` is never a Casbin policy object and `/sign` refuses a requested principal beginning with `$`, so it cannot be asked for; an ineligible caller is a coverage miss logged as `authz.self_target.ineligible`, never a silent grant; `TestAuthorize_SelfTarget*`, `TestValidate_SelfTargetRequiresSelfPrincipal`, `TestHandleSignRequest_ReservedPrincipalRejected` |
 | `SIGN-10` | Low | 2.4 | TR | Serial collision reduces revocation precision | Serial from `crypto/rand` over 2^64 `sign-public-key.go:91`; collision probability negligible |
+| `SIGN-11` | Low | 3.0 | S | No post-quantum certificate signature; CA signs ECDSA P-384, not ML-DSA-87 | CA key policy is CNSA 1.0 (`keypolicy`); `ssh-cert-signer` warns `loadkey.ca_key.not_approved` for anything weaker. x/crypto has ML-DSA under Go-specific names while OpenSSH added a composite `ssh-mldsa87-p384` type (not enabled by default); revisit when they converge (CNSA 2.0 requires ML-DSA-87) |
+| `EDGE-11` | Low | 3.0 | I | TLS 1.3 suites, OIDC token signatures and Kerberos enctypes are outside Cerberus's control | Go cannot restrict TLS 1.3 cipher suites, so a 1.3 client may pick AES-128-GCM or ChaCha20; key exchange is pinned to `SecP384r1MLKEM1024`/P-384 (`tlsconfig.go`). The IdP picks the OIDC signature algorithm (asymmetric-only allowlist, see `OIDC-1`) and the KDC the Kerberos enctypes |
 
 ## 10. Control posture — code-enforced vs deployment-enforced
 
@@ -584,6 +590,7 @@ from what the operator MUST provide; the deployment column is where most residua
 |---|---|---|---|
 | CA-key confidentiality vs. compromised host | Response bound to enclave attestation key (`CiphertextForRecipient`) | **KMS key policy: attestation-conditioned, Decrypt-only, no unconditioned Decrypt, no Encrypt** | KMS-1, KMS-2, SC-4 |
 | Which enclave image may decrypt | Attestation doc carries PCR measurements | **PCR0 pinned in KMS policy; refreshed on every EIF rebuild** | KMS-3, KMS-7, SC-1, SC-5 |
+| Key strength (user, CA and TLS keys) | `keypolicy` CNSA 1.0 (ECDSA P-384/P-521, RSA >= 3072): user keys refused in API and enclave; CA key and TLS cert key only warn (`loadkey.ca_key.not_approved`, `startup.tls_cert.not_approved`) | Rotate a non-CNSA CA ([Rotating the CA key to ECDSA P-384](RUNBOOK.md#rotating-the-ca-key-to-ecdsa-p-384)); issue the TLS certificate with an approved key | SIGN-6, SIGN-11, KMS-8 |
 | Ciphertext substitution (first load) | CA-pubkey pin (`CA_PUBLIC_KEY_PATH`), baked into packaged EIFs by default; refuses on mismatch | Decrypt-only policy is the primary control; pin is defense-in-depth (code-level opt-out by removing the Dockerfile COPY/ENV) | KMS-2, SC-10 |
 | CA swap after load | One-shot load gate pins the CA identity on first load; idempotent same-key reload, refuses a different key | Unconditional (independent of the pin); see `main.go` keyLoadGate | VSOCK-3b |
 | `/metrics` & `/health` exposure | Unauthenticated by design | **Network ACL restricting to LB/Prometheus** | EDGE-4, EDGE-5, DOS-3, LOG-3 |

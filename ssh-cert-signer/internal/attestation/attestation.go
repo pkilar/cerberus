@@ -28,6 +28,13 @@ const maxCMSEnvelopeBytes = 64 * 1024
 
 // attestationKeyBits is the RSA modulus size of the attestation key. KMS's
 // RecipientInfo uses RSAES_OAEP_SHA_256 with a 2048-bit key.
+//
+// This is below the CNSA 1.0 floor (RSA-3072) that keypolicy applies to every
+// other key, and it stays there on purpose: RSAES_OAEP_SHA_256 is the only
+// recipient algorithm KMS offers, AWS does not document which modulus sizes
+// it accepts, and a size KMS refused would stop the CA key from ever loading.
+// Raise it only after a key load against live KMS succeeds with the new size.
+// docs/THREAT-MODEL.md records the harvest-now-decrypt-later risk this leaves.
 const attestationKeyBits = 2048
 
 // Provider wraps NSM attestation document generation and CMS envelope decryption.

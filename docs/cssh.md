@@ -18,9 +18,12 @@ different identity.
 - `curl` built with GSS-API support (the system `curl` on RHEL / Amazon
   Linux / Debian / Ubuntu all qualify).
 - `jq`.
-- An ed25519 keypair at `~/.ssh/id_ed25519` (override with `CSSH_PUBKEY`). If you
-  don't have one, `cssh` generates it for you on first use (disable with
-  `CSSH_AUTOGEN=0`).
+- An ECDSA P-384 keypair at `~/.ssh/id_ecdsa` (override with `CSSH_PUBKEY`).
+  Cerberus certifies only CNSA 1.0 keys: ECDSA P-384, ECDSA P-521, or RSA of
+  3072 bits or more. Ed25519, ECDSA P-256, RSA-2048 and FIDO `sk-*` keys are
+  refused. If you don't have a key at the default path, `cssh` generates a
+  P-384 one for you on first use (disable with `CSSH_AUTOGEN=0`). An existing
+  key is never replaced.
 - The Cerberus API host's CA must be trusted by curl, either via the system
   trust store or by setting `CERBERUS_CACERT` to a CA bundle.
 
@@ -41,10 +44,10 @@ export CERBERUS_CACERT=/etc/pki/ca-trust/source/anchors/cerberus-ca.pem
 | --------------------- | ----------------------- | --------------------------------------------------------------- |
 | `CERBERUS_URL`        | *(required)*            | Base URL of the signing API; must be `https://`. `/sign` is appended. |
 | `CERBERUS_CACERT`     | system trust            | CA bundle to trust for the API's TLS cert.                      |
-| `CSSH_PUBKEY`         | `~/.ssh/id_ed25519.pub` | Public key to sign. The matching private key must exist.        |
+| `CSSH_PUBKEY`         | `~/.ssh/id_ecdsa.pub`   | Public key to sign. The matching private key must exist.        |
 | `CSSH_REFRESH_BEFORE` | `300`                   | Re-sign if cert expires within this many seconds.               |
 | `CSSH_PRINCIPALS`     | *(unset)*               | Comma-separated principals to request. If unset, `cssh` requests the destination's login user, resolved via `ssh -G` (falling back to your local login name). |
-| `CSSH_AUTOGEN`        | `1` (on)                | Auto-generate a passphraseless ed25519 keypair when the key is missing. Set `0`/`false`/`no`/`off` to disable and error instead. |
+| `CSSH_AUTOGEN`        | `1` (on)                | Auto-generate a passphraseless ECDSA P-384 keypair when the key is missing. Set `0`/`false`/`no`/`off` to disable and error instead. |
 | `CSSH_AUTH`           | `kerberos`              | Authentication method: `kerberos` (SPNEGO) or `oidc` (device flow). See [OIDC authentication](#oidc-authentication-device-flow). |
 
 ---
@@ -139,11 +142,11 @@ cssh --help                             # prints usage
 ```
 
 The cert is written to `<privkey>-cert.pub` (e.g.
-`~/.ssh/id_ed25519-cert.pub`), the conventional OpenSSH path. Inspect it
+`~/.ssh/id_ecdsa-cert.pub`), the conventional OpenSSH path. Inspect it
 with:
 
 ```sh
-ssh-keygen -L -f ~/.ssh/id_ed25519-cert.pub
+ssh-keygen -L -f ~/.ssh/id_ecdsa-cert.pub
 ```
 
 An explicit sign also writes `<privkey>-cert.requested` — one line with the cert's serial and the principal set
@@ -160,7 +163,7 @@ connecting**. It is silent by default; add `--verbose` to print the cert path
 then run other OpenSSH-based tools:
 
 ```sh
-cssh --sign-only                 # refresh ~/.ssh/id_ed25519-cert.pub
+cssh --sign-only                 # refresh ~/.ssh/id_ecdsa-cert.pub
 scp bigfile user@host:/tmp/      # picks up the adjacent cert automatically
 rsync -avz dir/ user@host:/dest/ # rsync runs ssh, which loads the cert
 sftp user@host
@@ -169,7 +172,7 @@ git clone ssh://git@host/repo.git
 
 Because the cert is written next to the private key as `<privkey>-cert.pub`,
 OpenSSH loads it automatically **when the tool uses that key as a default
-identity** — i.e. the default `~/.ssh/id_ed25519` (or another default name such
+identity** — i.e. the default `~/.ssh/id_ecdsa` (or another default name such
 as `id_rsa`, `id_ecdsa`). The common case needs no extra flags.
 
 If you signed a **non-default** key (via `CSSH_PUBKEY`/`--pubkey`), or your
@@ -187,8 +190,8 @@ connects — no agent keys, no other identities), pass the same options `cssh`
 uses:
 
 ```sh
-scp -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519 \
-    -o CertificateFile=~/.ssh/id_ed25519-cert.pub file user@host:
+scp -o IdentitiesOnly=yes -i ~/.ssh/id_ecdsa \
+    -o CertificateFile=~/.ssh/id_ecdsa-cert.pub file user@host:
 ```
 
 `--sign-only` still honors caching: it re-signs only when the cert is missing or
@@ -206,7 +209,7 @@ without re-signing per principal:
 ```sh
 cssh --sign-only --all-principals   # e.g. a cert valid for root, ec2-user, deploy
 scp file user@host:                 # use whichever principal the target expects
-ssh -i ~/.ssh/id_ed25519 root@host2
+ssh -i ~/.ssh/id_ecdsa root@host2
 ```
 
 - The server expands the **first group (alphabetically)** you belong to into its
@@ -259,7 +262,7 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 ## Behavior
 
 - **Key auto-generation.** If **neither** half of the key exists, `cssh`
-  generates a passphraseless ed25519 keypair at the target path (the key is
+  generates a passphraseless ECDSA P-384 keypair at the target path (the key is
   `0600`; a missing key directory is created as `0700`, but an existing
   directory keeps its mode) before signing. A half-present key (one
   file missing) is left untouched and surfaces as an error rather than being
@@ -332,6 +335,7 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 | `cssh: no Kerberos credential cache (run: kinit)`           | No cache file. Run `kinit`.                                                                            |
 | `cssh: TGT for X@REALM is expired (...) — run: kinit`       | Cache exists but the TGT has expired. Re-`kinit`.                                                      |
 | `cssh: signing failed (HTTP 403): Not authorized for ...`   | The principal you requested isn't in any group you belong to in the Cerberus config.                   |
+| `cssh: signing failed (HTTP 400): SSH key not accepted: ...` | The key's type is not CNSA 1.0 approved: Ed25519, ECDSA P-256, RSA below 3072 bits and FIDO `sk-*` keys are refused. `cssh` never changes an existing key. | Generate an approved key with `ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa`, or point `CSSH_PUBKEY` at an approved key. Users with an old `~/.ssh/id_ed25519` and the default config get a P-384 key generated automatically on first run, because the default path is now `~/.ssh/id_ecdsa`. |
 | `cssh: signing failed (HTTP 401): ...`                      | SPNEGO auth was rejected. Common causes: keytab kvno mismatch with the KDC, clock skew >5 min, no TGT. |
 | sshd rejects with `Certificate option "permit-pty" corrupt` | Server-side config bug — a flag-style cert extension was given a non-empty value. Fix the YAML.        |
 | ssh asks for a password                                     | The cert was issued for a different principal than the SSH login name. Use `--principals <login>`.     |
@@ -343,7 +347,7 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 If a cached cert seems wrong, the safest reset is:
 
 ```sh
-rm -f ~/.ssh/id_ed25519-cert.pub ~/.ssh/id_ed25519-cert.requested
+rm -f ~/.ssh/id_ecdsa-cert.pub ~/.ssh/id_ecdsa-cert.requested
 cssh --force user@host
 ```
 

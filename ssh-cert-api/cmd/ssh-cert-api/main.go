@@ -7,7 +7,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pkilar/cerberus/constants"
+	"github.com/pkilar/cerberus/keypolicy"
 	"github.com/pkilar/cerberus/logging"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/api"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/auth"
@@ -313,22 +313,16 @@ func main() {
 		// the request side.
 		WriteTimeout: api.SignTimeout + 10*time.Second,
 		IdleTimeout:  60 * time.Second,
-		// Pin the TLS policy explicitly rather than relying on Go's defaults.
-		// TLS 1.2 minimum keeps older Kerberos-aware HTTP clients working; the
-		// cipher list is restricted to AEAD constructions (TLS 1.3 has its
-		// own AEAD-only set and ignores this field).
-		TLSConfig: &tls.Config{
-			MinVersion:       tls.VersionTLS12,
-			CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
-			CipherSuites: []uint16{
-				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-				tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-			},
-		},
+		TLSConfig:    serverTLSConfig(),
+	}
+
+	// The certificate is the operator's, so a key outside CNSA 1.0 is a
+	// warning, never a refusal. A file that cannot be read is left to
+	// ListenAndServeTLS, which reports it and stops the process.
+	if err := checkTLSCertKey(cfg.TlsCert); err != nil {
+		if nae, ok := errors.AsType[*keypolicy.NotApprovedError](err); ok {
+			slog.Warn("startup.tls_cert.not_approved", "cert", cfg.TlsCert, "key", nae.Key, "error", err)
+		}
 	}
 
 	// --- 5b. Optional plain-HTTP listener for /health and /metrics ---

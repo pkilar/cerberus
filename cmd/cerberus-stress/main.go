@@ -14,7 +14,8 @@ package main
 import (
 	"cmp"
 	"context"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"fmt"
 	"math"
@@ -334,15 +335,16 @@ func makeContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 }
 
-// makeTestSSHKey generates an ED25519 SSH public key suitable as input to
-// the signer. The corresponding private key is discarded — we never need
-// to use it, only the cert that wraps the public part.
+// makeTestSSHKey generates an ECDSA P-384 SSH public key suitable as input to
+// the signer, which certifies only keys keypolicy approves (CNSA 1.0). The
+// corresponding private key is discarded — we never need to use it, only the
+// cert that wraps the public part.
 func makeTestSSHKey() (string, error) {
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return "", err
 	}
-	sshPub, err := ssh.NewPublicKey(pub)
+	sshPub, err := ssh.NewPublicKey(&key.PublicKey)
 	if err != nil {
 		return "", err
 	}
