@@ -1,3 +1,160 @@
+cerberus (0.17.0) unstable; urgency=medium
+
+  This release fixes the 21 findings of a security review of the whole codebase:
+  7 rated Must, 9 Should and 5 Consider. Minor rather than patch: code that runs
+  inside the enclave changed, so the EIF has to be rebuilt and its PCR0 changes,
+  and the API, the client and vsock-watch now refuse several configurations,
+  requests and settings that 0.16.0 accepted. Read the upgrade notes before
+  upgrading. The enclave protocol and the Go toolchain (1.27.4) are unchanged.
+
+  * Upgrade: rebuild the EIF from this release. Where the KMS key policy is
+    conditioned on PCR0, update it to the new PCR0 (pcr-manifest-<arch>.json)
+    BEFORE the new EIF is deployed.
+  * Upgrade: config.yaml is checked more strictly, and the RPM and Debian
+    packages restart a running cerberus-api, so review the configuration before
+    upgrading: one that 0.16.0 accepted can now stop the API from starting. It
+    is refused when:
+    - it has an unknown or misspelled key, is empty, or holds more than one YAML
+      document;
+    - a group name, member, allowed_principals entry or self_principal.deny
+      entry contains whitespace, a control or invisible Unicode formatting
+      character, U+FFFD, ',' or '#';
+    - there are two or more LDAP backends and a group with ldap_groups does not
+      name its ldap_backend (with one backend it is implied);
+    - an LDAP url scheme is not exactly lower-case ldap or ldaps (an upper-case
+      LDAPS:// was treated as plaintext);
+    - an srv: backend has a single-label srv.domain and no
+      srv.allowed_target_domains;
+    - login-as-principal@cerberus appears under permissions or critical_options,
+      an OpenSSH critical option under permissions or static_attributes, a
+      standard extension under critical_options, or one key in both permissions
+      and static_attributes;
+    - oauth.realm equals an LDAP backend realm, a strip_realms entry, a static
+      member's realm or the service principal's realm (this was a warning).
+  * Upgrade: an srv: LDAP backend now uses only SRV targets inside srv.domain.
+    Where the directory hosts live elsewhere, notably Active Directory's
+    dc._msdcs.<domain>, which points at hosts under <domain>, every target is
+    rejected (ldap.srv.target_rejected, then "no usable targets") until
+    srv.allowed_target_domains names the domain the hosts are in.
+  * Upgrade: /sign requires Content-Type: application/json and answers anything
+    else with 415. cssh and cerberus-stress already send it; other clients must.
+  * Upgrade: cssh refuses a CERBERUS_URL, --url, OIDC issuer or discovery
+    endpoint that is not https://, with no opt-out.
+  * Upgrade: where oauth: or ldap: is configured, the policy fingerprint changes
+    once, so every cssh user re-signs on first use after the upgrade.
+  * Upgrade: cerberus-session refuses a renewed certificate whose principals,
+    critical options or extensions differ from the original's, so a policy
+    change now stops the renewal of an open session instead of reaching the
+    remote side unnoticed.
+  * Upgrade: a CA_PUBLIC_KEY_PATH that is set but empty now stops the signer
+    from loading the CA key; only an absent variable opts out of the pin. The
+    packaged Dockerfile sets it to /app/ca_key.pub.
+  * Upgrade: cerberus-vsock-watch:
+    - refuses to start (exit 2) on a malformed CERBERUS_VSOCK_WATCH_* value
+      instead of falling back to the default;
+    - alerts on every enclave connect on a cgroup v1 host, or when cerberus-api
+      runs outside the packaged Slice=cerberus-api.slice: the cgroup check used
+      to be skipped silently there;
+    - pauses the external heartbeat while a configured detector is down;
+    - has a 0755 runtime directory (was 0750), so that cerberus-api can read its
+      status file, and ignores an lsm-enforce toggle file that is group- or
+      world-writable;
+    - runs with RestrictNamespaces, RestrictRealtime, RestrictSUIDSGID,
+      LockPersonality, ProtectClock, ProtectHostname and RestrictAddressFamilies
+      in its unit;
+    - ships an extra audit rule for 32-bit connects (arch=b32 -S socketcall);
+      delete that one line if augenrules rejects it on your architecture.
+  * Upgrade: unless cerberus-vsock-watch runs with --lsm-enforce, cerberus-api
+    logs startup.vsock_unenforced and vsock-watch logs vsockwatch.lsm.unenforced
+    at every start: until the LSM gate enforces, any local account on the host
+    can reach the enclave and have it sign. These are warnings only; enforcement
+    is unchanged.
+  * Upgrade: the enclave reports every failure to decrypt a CompleteKeyLoad
+    envelope as "CiphertextForRecipient rejected: could not decrypt it into a CA
+    private key" and logs the cause inside the enclave as
+    loadkey.complete.envelope_rejected. Anything that matches on the old texts
+    needs the new one.
+  * API and authentication:
+    - The Kerberos username and realm come from the KDC-issued ticket. The
+      authenticator's realm, which the client chooses, used to be trusted, so
+      any holder of a service ticket could authenticate as the same name in
+      another realm. A mismatch is a 401 (auth.kerberos.realm_mismatch).
+    - OIDC tokens are verified against a key set that refetches the JWKS at most
+      once per 30 s, where any caller could make each forged token trigger an
+      IdP request. An IdP key rotation can take up to 30 s to be honoured.
+    - The application/json requirement on /sign stops a hostile web page from
+      sending a signing request with a visitor's Kerberos credentials.
+    - One listener failing stops the process, so the cleartext /health can no
+      longer report healthy while /sign is down. Idle per-principal rate
+      limiters are evicted, and /health staleness is logged once per transition.
+  * Signer:
+    - The attestation RSA key is single-use: it is replaced after every
+      CompleteKeyLoad, success or failure, and every envelope failure looks the
+      same to the host. Together these close a CMS/CBC padding oracle through
+      which a compromised host could decrypt the CA key it relays. A failed
+      CompleteKeyLoad needs a new BeginKeyLoad, which cerberus-api already
+      sends.
+    - nitro-enclaves-sdk-go 1.2.2 refuses an envelope with bytes appended after
+      it, where they used to be dropped and the envelope still decrypted.
+  * Authorization and LDAP:
+    - An ldap_groups binding matches only groups resolved by the backend it
+      names, so a group in one directory can no longer satisfy a binding meant
+      for another.
+    - Startup warns (config.ldap.srv_system_roots) when an srv: backend uses TLS
+      without tls.ca_file.
+    - Principal, group and member names pass one check, applied at config load,
+      to the /sign body and to the authenticated username.
+    - The policy fingerprint covers the OIDC claim settings and each LDAP
+      backend's routing and query fields, so editing them invalidates cssh's
+      cached certificates.
+    - A cancelled request no longer fails the LDAP lookups that share its fetch,
+      and a uid matching several entries is a query error rather than a dead
+      connection.
+  * New, opt-in: KMS_POLICY_CANARY_PATH names a throwaway ciphertext under the
+    CA key's CMK. After the attested Decrypt, cerberus-api tries to decrypt it
+    without attestation and stops unless KMS refuses, that is unless the key
+    policy really requires attestation (keyload.canary.*). See
+    docs/kms-attestation-policy.md.
+  * cssh and cerberus-session:
+    - OIDC tokens and client secrets reach curl on stdin, never on its command
+      line.
+    - Text from the server or the IdP is stripped of terminal escape sequences
+      before it is printed, and no curl call follows a redirect to anything but
+      https.
+    - An option given without its value exits 2 instead of looping, cssh no
+      longer changes the permissions of key directories it did not create, and
+      renewal never prompts.
+  * cerberus-vsock-watch:
+    - The LSM path kills a process only on a Blockworthy verdict, from outside
+      the API's slice, with the slice's cgroup re-checked at that moment.
+    - A detector that stops raises an alert, a connect whose address cannot be
+      read is reported instead of dropped, and ring-buffer reserve failures are
+      counted and alerted on.
+    - Slack alerts escape attacker-chosen exe paths, logged webhook and
+      heartbeat errors carry only scheme://host, and the local alert record is
+      written independently of the webhook, which is retried and deduplicated
+      over 30 s.
+    - The LSM gate's effective mode is published in
+      /run/cerberus-vsock-watch/lsm-status (--lsm-status-file).
+    - The enclave CID and port are set at load time from the constants package,
+      and make vsock-watch-bpf-check, run in CI, proves the committed BPF
+      objects are a byte-for-byte build of their sources with the pinned clang
+      18.1.3.
+    - The LSM guard no longer hangs on a ring-buffer read error.
+  * Dependencies in ssh-cert-api and ssh-cert-signer: aws-sdk-go-v2/config
+    1.33.18 -> 1.33.21 and service/kms 1.62.6 -> 1.63.0. In ssh-cert-signer:
+    nitro-enclaves-sdk-go 1.2.1 -> 1.2.2.
+  * docs/THREAT-MODEL.md, docs/RUNBOOK.md and docs/kms-attestation-policy.md
+    follow each fix.
+  * govulncheck reports no vulnerabilities in any module.
+  * Not yet verified on a Nitro host: that the rebuilt BPF objects load and
+    attach, that vsock-watch starts under its new sandboxing, the 32-bit
+    socketcall audit rule, and the key load end to end with the single-use
+    attestation key. The canary's assumptions about KMS have not been checked
+    against live KMS.
+
+ -- Paul Kilar <pkilar@gmail.com>  Thu, 03 Dec 2026 17:55:00 -0500
+
 cerberus (0.16.0) unstable; urgency=medium
 
   The enclave signer now reaches the Nitro Security Module through the NSM
