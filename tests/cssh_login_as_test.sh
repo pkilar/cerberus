@@ -156,13 +156,13 @@ setup() {
     XDG_CACHE_HOME="$SANDBOX/cache"
     export XDG_CACHE_HOME
 
-    "$REAL_SSH_KEYGEN" -q -t ed25519 -N '' -C cssh-test-ca -f "$SANDBOX/ca" \
+    "$REAL_SSH_KEYGEN" -q -t ecdsa -b 384 -N '' -C cssh-test-ca -f "$SANDBOX/ca" \
         || fail "could not generate a test CA key"
-    "$REAL_SSH_KEYGEN" -q -t ed25519 -N '' -C cssh-test-user \
-        -f "$SANDBOX/.ssh/id_ed25519" \
+    "$REAL_SSH_KEYGEN" -q -t ecdsa -b 384 -N '' -C cssh-test-user \
+        -f "$SANDBOX/.ssh/id_ecdsa" \
         || fail "could not generate a test user key"
 
-    PRIVKEY="$SANDBOX/.ssh/id_ed25519"
+    PRIVKEY="$SANDBOX/.ssh/id_ecdsa"
     PUBKEY="$PRIVKEY.pub"
     CERT="$PRIVKEY-cert.pub"
     SIDECAR="$PRIVKEY-cert.requested"

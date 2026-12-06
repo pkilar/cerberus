@@ -4,7 +4,7 @@
 # and drops it next to the matching private key as <key>-cert.pub, where ssh(1)
 # auto-loads it. Caches the cert and re-signs only when it is missing,
 # unreadable, or about to expire. If the user has no SSH key yet, cssh generates
-# an ed25519 keypair first (opt out: CSSH_AUTOGEN=0).
+# an ECDSA P-384 keypair first (opt out: CSSH_AUTOGEN=0).
 #
 # Authenticates to the API with Kerberos/SPNEGO by default. Set CSSH_AUTH=oidc
 # (or pass --oauth) to authenticate with an OIDC identity provider instead, via
@@ -48,12 +48,12 @@
 #                         /sign appended).
 #   CERBERUS_CACERT       CA bundle to trust for the API's TLS cert (optional;
 #                         defaults to the system trust store).
-#   CSSH_PUBKEY           Public key to sign (default ~/.ssh/id_ed25519.pub).
+#   CSSH_PUBKEY           Public key to sign (default ~/.ssh/id_ecdsa.pub).
 #   CSSH_REFRESH_BEFORE   Re-sign if the cert expires within N seconds (default 300).
 #   CSSH_PRINCIPALS       Comma-separated principals to request. If unset, cssh
 #                         asks `ssh -G` for the login user of the destination
 #                         (covers user@host, -l user, and ssh_config User).
-#   CSSH_AUTOGEN          Auto-generate a passphraseless ed25519 keypair when the
+#   CSSH_AUTOGEN          Auto-generate a passphraseless ECDSA P-384 keypair when the
 #                         key is missing (default on). Set to 0/false/no/off to
 #                         disable and error instead.
 #   CSSH_AUTH             Authentication method: "kerberos" (default) or "oidc".
@@ -568,7 +568,7 @@ EOF
         return 2
     fi
 
-    local pubkey="${CSSH_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
+    local pubkey="${CSSH_PUBKEY:-$HOME/.ssh/id_ecdsa.pub}"
     local cerberus_url="${CERBERUS_URL:-}"
     local cacert="${CERBERUS_CACERT:-}"
     local refresh_before="${CSSH_REFRESH_BEFORE:-300}"
@@ -702,7 +702,7 @@ EOF
     fi
     local privkey="${pubkey%.pub}"
 
-    # Auto-generate an ed25519 keypair when NEITHER half exists, so a first-time
+    # Auto-generate an ECDSA P-384 keypair when NEITHER half exists, so a first-time
     # user doesn't have to run ssh-keygen by hand. Only when both are absent — a
     # half-present key (one file missing) is left alone and surfaces as the
     # readability error below, never silently clobbered. Opt out with
@@ -726,8 +726,8 @@ EOF
                 # existed (a shared directory, or "." when the key path has no
                 # directory part) is not cssh's to re-permission.
                 [ "$keydir_created" -eq 0 ] || chmod 700 "$keydir" 2>/dev/null
-                printf 'cssh: no SSH key at %s; generating an ed25519 keypair (set CSSH_AUTOGEN=0 to disable)\n' "$privkey" >&2
-                if ! ssh-keygen -t ed25519 -f "$privkey" -N '' \
+                printf 'cssh: no SSH key at %s; generating an ECDSA P-384 keypair (set CSSH_AUTOGEN=0 to disable)\n' "$privkey" >&2
+                if ! ssh-keygen -t ecdsa -b 384 -f "$privkey" -N '' \
                     -C "cssh ${USER:-$(id -un 2>/dev/null)}" >/dev/null 2>&1; then
                     printf 'cssh: failed to generate SSH key at %s\n' "$privkey" >&2
                     unset -f _cssh_check_krb
