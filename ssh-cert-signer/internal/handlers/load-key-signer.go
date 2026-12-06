@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/pkilar/cerberus/keypolicy"
 	"github.com/pkilar/cerberus/logging"
 	"github.com/pkilar/cerberus/ssh-cert-signer/internal/attestation"
 )
@@ -186,6 +187,16 @@ func parseCASigner(ctx context.Context, plaintextKey []byte) (ssh.Signer, error)
 	}
 	if err := verifyPinnedCAPublicKey(ctx, signer); err != nil {
 		return nil, err
+	}
+	// A CA key outside CNSA 1.0 (Ed25519 was make encrypt-ca-key's type before
+	// 0.18.0) still loads. Refusing it would stop every existing deployment on
+	// upgrade, and sshd goes on trusting it whatever the enclave does: only
+	// rotating the CA retires it (docs/RUNBOOK.md). So warn on every load.
+	if cpk, ok := signer.PublicKey().(ssh.CryptoPublicKey); ok {
+		if err := keypolicy.Check(cpk.CryptoPublicKey()); err != nil {
+			slog.WarnContext(ctx, "loadkey.ca_key.not_approved",
+				"key_type", signer.PublicKey().Type(), "error", err)
+		}
 	}
 	return signer, nil
 }

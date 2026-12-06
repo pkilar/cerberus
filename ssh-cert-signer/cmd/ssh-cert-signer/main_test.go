@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -26,8 +28,15 @@ import (
 // generation is expensive, and most callers just need "a test CA signer" /
 // "a test user pubkey" — generating fresh per call is wasted CI time.
 var (
-	cachedCAKey   = sync.OnceValue(func() *rsa.PrivateKey { return mustGenRSA(2048) })
-	cachedUserKey = sync.OnceValue(func() *rsa.PrivateKey { return mustGenRSA(2048) })
+	cachedCAKey = sync.OnceValue(func() *rsa.PrivateKey { return mustGenRSA(2048) })
+	// The user key must pass keypolicy (CNSA 1.0); ECDSA P-384 is what cssh generates.
+	cachedUserKey = sync.OnceValue(func() *ecdsa.PrivateKey {
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			panic(err) // process-local fixture; failure here means rand.Reader is broken
+		}
+		return k
+	})
 )
 
 func mustGenRSA(bits int) *rsa.PrivateKey {
@@ -164,7 +173,7 @@ func TestSignPublicKey(t *testing.T) {
 
 				if response != nil && response.SignedKey != "" {
 					// Verify the signed key format
-					if !strings.Contains(response.SignedKey, "ssh-rsa-cert-v01@openssh.com") {
+					if !strings.Contains(response.SignedKey, ssh.CertAlgoECDSA384v01) {
 						t.Error("signed key should contain certificate type identifier")
 					}
 

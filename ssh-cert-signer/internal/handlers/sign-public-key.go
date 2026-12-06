@@ -1,13 +1,8 @@
 package handlers
 
 import (
-	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -15,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pkilar/cerberus/keypolicy"
 	"github.com/pkilar/cerberus/messages"
 
 	"golang.org/x/crypto/ssh"
@@ -25,9 +21,6 @@ const (
 	clockSkewSeconds = 300 // 5 minutes
 	// Nonce size in bytes
 	nonceSize = 32
-	// Minimum RSA key size accepted in submitted public keys. Anything below
-	// 2048 is too weak to certify even for a short-lived cert.
-	minRSAKeyBits = 2048
 )
 
 // SignPublicKey contains the core logic for signing the SSH key.
@@ -49,22 +42,13 @@ func SignPublicKey(ctx context.Context, caSigner ssh.Signer, req messages.Enclav
 		return nil, fmt.Errorf("CA signer is not initialized; the CA key has not been loaded yet")
 	}
 
-	publicKey, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(req.SSHKey))
+	// keypolicy.ParseUserKey is the same call the API makes on the same string,
+	// so the host's 400 and this refusal cannot drift apart; this one is the
+	// verdict that counts. It refuses SSH options and trailing data rather than
+	// dropping them, and any key outside CNSA 1.0 (Ed25519, P-256, RSA below
+	// 3072 bits, FIDO sk-* keys, certificates).
+	publicKey, err := keypolicy.ParseUserKey(req.SSHKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse public key: %w", err)
-	}
-	// The input must be a bare authorized_keys-style key blob. Prefix options
-	// (e.g. `cert-authority,no-pty ssh-rsa ...`) and trailing bytes are silently
-	// dropped by ParseAuthorizedKey today; refuse them so the input string the
-	// caller sent is faithfully what we sign.
-	if len(options) > 0 {
-		return nil, fmt.Errorf("public key must not carry SSH options")
-	}
-	if len(bytes.TrimSpace(rest)) > 0 {
-		return nil, fmt.Errorf("public key must not carry trailing data")
-	}
-
-	if err := validatePublicKey(publicKey); err != nil {
 		return nil, fmt.Errorf("rejected public key: %w", err)
 	}
 
@@ -208,42 +192,4 @@ func validateSigningRequest(req messages.EnclaveSigningRequest) (time.Duration, 
 	}
 
 	return validity, nil
-}
-
-// validatePublicKey restricts the algorithms and key sizes the signer will
-// issue certificates for. Even when the host has authorized the request, the
-// enclave refuses to certify keys it considers too weak to be useful for
-// short-lived auth.
-func validatePublicKey(publicKey ssh.PublicKey) error {
-	cpk, ok := publicKey.(ssh.CryptoPublicKey)
-	if !ok {
-		return fmt.Errorf("unsupported public key wrapper: %T", publicKey)
-	}
-	switch k := cpk.CryptoPublicKey().(type) {
-	case *rsa.PublicKey:
-		// No upper bound is enforced here: ssh.ParseAuthorizedKey (called
-		// above, inside the enclave) already rejects RSA moduli larger than
-		// 8192 bits ("ssh: rsa modulus too large"), so an oversized key never
-		// reaches this switch. 8192-bit RSA is strong, not pathological, so we
-		// only enforce the lower bound here.
-		if k.N.BitLen() < minRSAKeyBits {
-			return fmt.Errorf("RSA key too small: %d bits (minimum %d)", k.N.BitLen(), minRSAKeyBits)
-		}
-	case *ecdsa.PublicKey:
-		// Explicit curve allowlist. ssh.ParseAuthorizedKey currently only
-		// emits NIST-P256/P384/P521, but enumerating them here keeps the
-		// signer's contract local instead of depending on a transitive
-		// parser invariant that may widen in a future x/crypto release.
-		switch k.Curve {
-		case elliptic.P256(), elliptic.P384(), elliptic.P521():
-			// OK
-		default:
-			return fmt.Errorf("unsupported ECDSA curve: %s", k.Curve.Params().Name)
-		}
-	case ed25519.PublicKey:
-		// Ed25519 is fixed-strength; nothing more to check.
-	default:
-		return fmt.Errorf("unsupported public key type: %T", k)
-	}
-	return nil
 }
