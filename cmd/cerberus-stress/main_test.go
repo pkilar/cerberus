@@ -176,7 +176,7 @@ func TestMakeTestSSHKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("makeTestSSHKey: %v", err)
 	}
-	if !strings.HasPrefix(key, "ssh-ed25519 ") {
+	if !strings.HasPrefix(key, ssh.KeyAlgoECDSA384+" ") {
 		t.Errorf("key prefix wrong: %q", key)
 	}
 	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(key)); err != nil {
