@@ -112,6 +112,10 @@ Install it where the service can read it (e.g. `/etc/cerberus/kms-policy-canary.
 - It cannot tell which key a mis-made canary was encrypted under if KMS authorizes against the blob's key rather than the requested `KeyId`; make the canary with the CA key's ARN (the command above) so the question never arises. The evaluation order has not been verified against live KMS.
 - A development policy with no `Condition` (see below) makes the canary fail by design.
 
+## Residual risk: the attestation key is RSA-2048
+
+The envelope KMS returns (`CiphertextForRecipient`) is AES-256-CBC content under a key wrapped to the enclave's ephemeral RSA-2048 attestation key (`RSAES_OAEP_SHA_256`, the only algorithm KMS `RecipientInfo` allows). AWS does not document which RSA sizes KMS accepts for that key, and there is no ML-KEM recipient option, so the size is unchanged. Anyone who records the envelope and later breaks RSA-2048 recovers the CA private key (harvest-now-decrypt-later; `KMS-8` in `THREAT-MODEL.md`). Rotate the CA key periodically, limit who can capture the host's memory or its KMS responses, and revisit when KMS offers a post-quantum recipient. Raising the key to 3072 or 4096 bits needs a test against live KMS first.
+
 ## Development Mode
 
 During development, omit the `Condition` block entirely:

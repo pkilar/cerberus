@@ -166,8 +166,10 @@ Do this on a trusted, single-tenant host. Generate into a **RAM-backed** directo
 
    ```bash
    work=$(mktemp -d -p /dev/shm cerberus-ca.XXXXXX)   # RAM-backed working dir
-   ssh-keygen -t ed25519 -f "$work/ca_key" -N "" -C "Cerberus SSH CA"
+   ssh-keygen -t ecdsa -b 384 -f "$work/ca_key" -N "" -C "Cerberus SSH CA"
    ```
+
+   The CA key should be ECDSA P-384 (CNSA 1.0, the key policy Cerberus applies to every key it handles); `make -C ssh-cert-signer encrypt-ca-key` generates one for you. A CA key outside that policy (Ed25519, ECDSA P-256, RSA below 3072 bits) still loads, but the enclave logs `loadkey.ca_key.not_approved` at every load.
 
 2. **Encrypt the private key with KMS**, then move only the two safe artifacts
    (encrypted `ca_key.enc`, public `ca_key.pub`) into your working directory and

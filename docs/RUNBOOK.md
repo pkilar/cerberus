@@ -848,6 +848,7 @@ GET /metrics
 
 - **No authentication required.** Standard Prometheus exposition format from `promhttp.Handler()`.
 - Exposes `cerberus_sign_*` and `cerberus_enclave_errors_total` (request-path counters), plus the enclave-resource series populated by the background poller in `EnclaveMetricsCollector`:
+  - `cerberus_sign_requests_total` carries an `outcome` label. The key-validation outcomes are `invalid_key` (malformed key, options or trailing data; HTTP 400 `Invalid SSH key`) and `key_not_approved` (a well-formed key outside the CNSA 1.0 key policy; HTTP 400 `SSH key not accepted: ...`). A sustained `key_not_approved` rate means clients still send Ed25519, ECDSA P-256 or RSA-2048 keys.
   - `cerberus_enclave_cpu_seconds_total{mode="user|nice|system|idle|iowait|irq|softirq"}` - counter, seconds.
   - `cerberus_enclave_memory_bytes{type="total|available|free|buffers|cached"}` - gauge, bytes.
   - `cerberus_enclave_metrics_scrape_errors_total` - counter; increments on every failed VSOCK probe.
@@ -923,6 +924,14 @@ Successfully signed SSH key ID: alice@REALM.COM
 Signing failed: <error details>
 ```
 
+**Key policy events:**
+
+| Event | Level | Service | Meaning |
+|---|---|---|---|
+| `sign.key.not_approved` | Info | API | A `/sign` request carried a well-formed key outside CNSA 1.0 (`principal`, `key`, `remote_addr`); answered 400 before authorization |
+| `loadkey.ca_key.not_approved` | Warn | enclave | The CA key is outside CNSA 1.0 (`key_type`, `error`); logged at every load, the key still loads. See [Rotating the CA key to ECDSA P-384](#rotating-the-ca-key-to-ecdsa-p-384) |
+| `startup.tls_cert.not_approved` | Warn | API | The TLS certificate key is not ECDSA P-384/P-521 or RSA >= 3072 bits (`cert`, `key`, `error`); warning only, the listener still starts |
+
 **Debug mode** (`DEBUG=true`) adds verbose output including VSOCK communication details. AWS credentials are not sent to the enclave; the host uses its EC2 instance role directly for the KMS call, so there is nothing to redact on the wire.
 
 ---
@@ -940,7 +949,7 @@ Because `ca_key.enc` (and `ca_key.pub`, the integrity pin) are baked into the EI
 1. Generate a new SSH CA key pair into a RAM-backed working directory:
    ```bash
    work=$(mktemp -d -p /dev/shm cerberus-ca.XXXXXX)
-   ssh-keygen -t ed25519 -f "$work/ca_key" -N ""
+   ssh-keygen -t ecdsa -b 384 -f "$work/ca_key" -N ""
    ```
 2. Encrypt the private key with KMS, then move only the two safe artifacts (encrypted `ca_key.enc`, public `ca_key.pub`) into the current directory:
    ```bash
@@ -964,10 +973,30 @@ Because `ca_key.enc` (and `ca_key.pub`, the integrity pin) are baked into the EI
 7. Distribute the new `ca_key.pub` to all SSH servers that trust the CA.
 8. Restart the enclave (`sudo systemctl restart cerberus-signer` for RPM installs, or follow [Restarting the Enclave](#restarting-the-enclave)). The signer loads the key at startup.
 
+### Rotating the CA key to ECDSA P-384
+
+Use this to move an existing deployment from an Ed25519 (or otherwise non-CNSA 1.0) CA to ECDSA P-384. The old CA still works until you switch, and sshd trusts whatever is in `TrustedUserCAKeys`, so run the old and new CA side by side for one certificate-validity window. The enclave logs `loadkey.ca_key.not_approved` at every load while the CA key is outside CNSA 1.0, so that line is also how you find deployments that still need this.
+
+1. Keep a copy of the current `ssh-cert-signer/ca_key.pub` somewhere safe. You need it for the overlap, and `make clean-ca-key` deletes it.
+2. Remove the old material and generate the new key in one step each:
+   ```bash
+   make -C ssh-cert-signer clean-ca-key
+   make -C ssh-cert-signer encrypt-ca-key KMS_KEY_ARN=arn:aws:kms:region:account:key/key-id
+   ```
+   `encrypt-ca-key` generates an ECDSA P-384 key in a RAM-backed directory, encrypts it with KMS to `ca_key.enc`, and keeps the new `ca_key.pub`.
+3. Add the **new** `ca_key.pub` to every sshd's `TrustedUserCAKeys` file **alongside** the old one (one key per line), and reload sshd. Do this before the switch, or users are locked out the moment the new CA signs.
+4. Rebuild the EIF (`make eif-amd64` or `make eif-arm64`); it bakes in the new `ca_key.enc` and the new `ca_key.pub` pin. If the KMS key policy is conditioned on PCR0, update it from `ssh-cert-signer/pcr-manifest-<arch>.json` **before** deploying (see [Updating the EIF](#updating-the-eif-enclave-image)).
+5. Deploy the new EIF, then restart the signer and the API in that order (`sudo systemctl restart cerberus-signer && sudo systemctl restart cerberus-api` on RPM installs, or follow [Restarting the Enclave](#restarting-the-enclave)).
+6. Verify:
+   - `loadkey.ca_key.not_approved` is no longer logged by the signer.
+   - A freshly issued certificate shows an ECDSA CA: `ssh-keygen -L -f <cert>` prints `Signing CA: ECDSA SHA256:... (using ecdsa-sha2-nistp384)`. `ssh-keygen -l -f ca_key.pub` on the distributed key shows 384 bits and `(ECDSA)`.
+7. Open `cerberus-session` sessions cannot renew across the switch, because renewal requires the same CA key. Users re-run `cssh`. Certificates signed by the old CA stay valid until they expire.
+8. After the longest configured certificate validity has elapsed since the switch, remove the old CA line from every `TrustedUserCAKeys`.
+
 ### Rotating the TLS Certificate
 
 1. Obtain a new TLS certificate and key.
-2. Replace the files at the paths specified in `config.yaml` (`tls_cert`, `tls_key`).
+2. Replace the files at the paths specified in `config.yaml` (`tls_cert`, `tls_key`). Use an ECDSA P-384/P-521 or RSA >= 3072 bit key; any other key still serves but logs `startup.tls_cert.not_approved`. `make -C ssh-cert-api tls-certs` makes a P-384 self-signed certificate for local runs.
 3. Restart the API service:
    ```bash
    sudo systemctl restart cerberus-api
@@ -1099,6 +1128,8 @@ EIF builds can be done on any build host that has Go, Docker (with `buildx`), `n
 | `failed to decrypt key with KMS`                | KMS permissions or PCR mismatch      | Verify IAM role has `kms:Decrypt`; check PCR values in KMS key policy match the running EIF |
 | `validity duration exceeds maximum allowed 24h` | Requested validity too long          | Reduce `validity` in config.yaml to ≤ 24h                                                   |
 | `failed to parse public key`                    | Malformed SSH public key in request  | Verify the key is a valid SSH public key (e.g., `ssh-keygen -l -f key.pub`)                 |
+| `SSH key not accepted: ... is not an approved key` (HTTP 400, metric `key_not_approved`) | The submitted key is Ed25519, ECDSA P-256, RSA below 3072 bits, a FIDO security key (`sk-*`) or another type outside CNSA 1.0 | The user generates an approved key: `ssh-keygen -t ecdsa -b 384`. `cssh` does this on its own when `~/.ssh/id_ecdsa` is absent; one that points `CSSH_PUBKEY` at an old key must change it. `sign.key.not_approved` in the API log names who sends them |
+| `Invalid SSH key` (HTTP 400, metric `invalid_key`) | The key is malformed, carries `authorized_keys` options, or has trailing data | Send exactly one bare public key line (`ssh-keygen -l -f key.pub` must accept it) |
 | `Signing failed` (HTTP 500)                     | Generic signing error                | Check API logs for details; enclave may be unresponsive                                     |
 
 ### Authentication Failures
@@ -1150,6 +1181,9 @@ There is no longer a VSOCK KMS proxy. The host calls `kms:Decrypt` directly over
 | Can't reach API from client | Security group blocks port 8443      | Add inbound rule for TCP 8443                                                |
 | KMS calls fail              | No outbound internet or VPC endpoint | Set up a KMS VPC endpoint or ensure NAT gateway for outbound HTTPS           |
 | TLS handshake failure       | Certificate doesn't match hostname   | Regenerate cert with correct SAN/CN, or use `-k` (insecure) for testing only |
+| TLS handshake failure from an older client (curl: `tls alert handshake failure`; API log: `http: TLS handshake error ... tls: no key exchanges supported by both client and server` or `... no cipher suite supported by both client and server`) | The listener offers only P-384 and the hybrid ML-KEM-1024 + P-384 key exchange; X25519, P-256 and the ML-KEM-768 hybrids are no longer offered, and TLS 1.2 is limited to `ECDHE-{ECDSA,RSA}-AES256-GCM-SHA384`. A client that offers only X25519/P-256, or only AES-128/ChaCha20 under TLS 1.2, cannot connect | Update the client's TLS library, or configure it to offer P-384 (for curl, `--curves P-384`). Go's default client, current curl/OpenSSL and browsers connect as is. The plain-HTTP observability listener is unaffected |
+| `startup.tls_cert.not_approved` in the API log | The TLS certificate key is not ECDSA P-384/P-521 or RSA >= 3072 bits | Warning only. Reissue the certificate with an approved key (see [Rotating the TLS Certificate](#rotating-the-tls-certificate)) |
+| `loadkey.ca_key.not_approved` in the signer log | The CA key is outside CNSA 1.0 (for example Ed25519) | The key still loads. Rotate with [Rotating the CA key to ECDSA P-384](#rotating-the-ca-key-to-ecdsa-p-384) |
 
 ### RPM Package Issues
 
@@ -1373,6 +1407,8 @@ Response (success):
   "policy_fingerprint": "3b7c9e0f…"
 }
 ```
+
+`ssh_key` must be a bare ECDSA P-384, ECDSA P-521 or RSA (>= 3072 bits) public key; anything else is answered 400 (see [Signing Failures](#signing-failures)).
 
 The field name is `signed_key` — defined by `messages.SigningResponse` (`messages/messages.go`) and validated by `messages/messages_test.go`. Don't rename in docs; this is the wire contract shared with stress clients and any future SDK. `policy_fingerprint` is the value served by the [Policy Endpoint](#policy-endpoint); clients that do not cache certificates may ignore it.
 
@@ -1608,11 +1644,11 @@ kinit user@REALM.COM
 curl -k --negotiate -u : \
   -X POST https://cerberus.example.com:8443/sign \
   -H "Content-Type: application/json" \
-  -d "{\"ssh_key\": \"$(cat ~/.ssh/id_rsa.pub)\", \"principals\": [\"ec2-user\"]}" \
-  -o ~/.ssh/id_rsa-cert.pub
+  -d "{\"ssh_key\": \"$(cat ~/.ssh/id_ecdsa.pub)\", \"principals\": [\"ec2-user\"]}" \
+  -o ~/.ssh/id_ecdsa-cert.pub
 
 # Verify the certificate
-ssh-keygen -L -f ~/.ssh/id_rsa-cert.pub
+ssh-keygen -L -f ~/.ssh/id_ecdsa-cert.pub
 
 # SSH using the certificate (automatic if cert matches key)
 ssh ec2-user@server.example.com
