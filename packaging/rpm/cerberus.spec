@@ -480,6 +480,36 @@ exit 0
 # Changelog
 # ---------------------------------------------------------------------------
 %changelog
+* Mon Dec 07 2026 Paul Kilar <pkilar@gmail.com> - 0.18.1-1
+- Fixes cerberus-api 0.18.0, which does not start. Only the API changed: the
+  signer, the enclave protocol, the configuration file, the TLS profile and the
+  Go toolchain (1.27.4) are as in 0.18.0.
+- cerberus-api 0.18.0 exits at startup with "http2: TLSConfig.CipherSuites is
+  missing an HTTP/2-required AES_128_GCM_SHA256 cipher". net/http turns HTTP/2
+  on by default and refuses to start it when the TLS 1.2 cipher suites lack
+  TLS_ECDHE_*_WITH_AES_128_GCM_SHA256, which RFC 9113 section 9.2.2 makes
+  mandatory for HTTP/2 over TLS 1.2 and which the CNSA 1.0 suite list of 0.18.0
+  leaves out. The HTTPS listener now speaks HTTP/1.1 only. Clients choose the
+  protocol through ALPN, so curl, Go clients and browsers need no change. The
+  TLS profile is unchanged: SecP384r1MLKEM1024 or P-384 key exchange, and under
+  TLS 1.2 only the ECDHE AES-256-GCM-SHA384 suites.
+- A host that cannot upgrade at once can start 0.18.0 with GODEBUG=http2server=0
+  in /etc/sysconfig/cerberus-api (RPM), /etc/default/cerberus-api (Debian) or
+  /etc/conf.d/cerberus-api (Arch). Remove it after upgrading; 0.18.1 does not
+  need it.
+- No enclave code changed, so an EIF built from 0.18.0 can stay deployed. The
+  signer binary carries the version string, so an EIF rebuilt from 0.18.1, or a
+  cerberus-signer-eif package built from it, has a new PCR0: update a
+  PCR0-conditioned KMS key policy first, as for any new EIF.
+- A new test starts the HTTPS server through ServeTLS, as cerberus-api does, and
+  makes requests over TLS 1.3 and TLS 1.2. The 0.18.0 tests made handshakes on a
+  bare TLS listener only, which is how the failure shipped.
+- docs/RUNBOOK.md has a row for the startup error; EDGE-9 in
+  docs/THREAT-MODEL.md notes that the listener speaks HTTP/1.1.
+- govulncheck reports no vulnerabilities in any module.
+- Not yet verified: the packaged cerberus-api starting end to end, which needs
+  an enclave and KMS for the CA-key load that comes first; and, as for 0.18.0, a
+  key load and signing with an ECDSA P-384 CA key on a Nitro host.
 * Sun Dec 06 2026 Paul Kilar <pkilar@gmail.com> - 0.18.0-1
 - Cerberus now holds every key it handles to the CNSA 1.0 set, following the
   NSA's December 2026 advisory "Immediate Actions to Push Toward Post-Quantum"
