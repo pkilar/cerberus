@@ -14,6 +14,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -89,6 +90,109 @@ func handshake(t *testing.T, client *tls.Config) (tls.ConnectionState, error) {
 	_ = conn.Close()
 	<-done
 	return state, err
+}
+
+// TestHTTPSServer_Serves starts newHTTPSServer the way main does, through
+// ServeTLS with the certificate and key in files, and makes a request over
+// TLS 1.3 and over TLS 1.2 from a client that also offers HTTP/2. net/http's
+// HTTP/2 setup refuses a TLS 1.2 suite list without AES-128-GCM (RFC 9113
+// section 9.2.2 makes it mandatory) and CNSA 1.0 rules that suite out, so the
+// server has to speak HTTP/1.1 only: with HTTP/2 left on, ServeTLS returns that
+// error and the API never starts.
+func TestHTTPSServer_Serves(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, der := selfSigned(t, key)
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newHTTPSServer("", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		err := srv.ServeTLS(ln, certFile, keyFile)
+		_ = ln.Close() // a server that fails to start must not leave clients waiting
+		served <- err
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("ServeTLS: %v", err)
+		}
+	})
+	url := "https://" + ln.Addr().String() + "/"
+
+	for _, tc := range []struct {
+		name       string
+		maxVersion uint16
+		version    uint16
+	}{
+		{"TLS 1.3", 0, tls.VersionTLS13},
+		{"TLS 1.2", tls.VersionTLS12, tls.VersionTLS12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := x509.NewCertPool()
+			pool.AddCert(leaf)
+			tr := &http.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:    pool,
+					ServerName: "localhost",
+					MaxVersion: tc.maxVersion,
+				},
+				ForceAttemptHTTP2: true,
+			}
+			defer tr.CloseIdleConnections()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := (&http.Client{Transport: tr, Timeout: 10 * time.Second}).Do(req)
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusNoContent)
+			}
+			if resp.TLS == nil {
+				t.Fatal("response has no TLS state")
+			}
+			if resp.TLS.Version != tc.version {
+				t.Errorf("TLS version = %s, want %s", tls.VersionName(resp.TLS.Version), tls.VersionName(tc.version))
+			}
+			if got := resp.TLS.NegotiatedProtocol; got != "http/1.1" {
+				t.Errorf("ALPN protocol = %q, want %q", got, "http/1.1")
+			}
+			if resp.ProtoMajor != 1 {
+				t.Errorf("protocol = %s, want HTTP/1.1", resp.Proto)
+			}
+			if tc.version == tls.VersionTLS12 && resp.TLS.CipherSuite != tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 {
+				t.Errorf("cipher suite = %s, want %s", tls.CipherSuiteName(resp.TLS.CipherSuite),
+					tls.CipherSuiteName(tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384))
+			}
+		})
+	}
 }
 
 // TestServerTLSConfig_KeyExchange: TLS 1.3 key exchange is the CNSA set the

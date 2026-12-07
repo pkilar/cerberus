@@ -1104,12 +1104,13 @@ EIF builds can be done on any build host that has Go, Docker (with `buildx`), `n
 
 ### API Service Won't Start
 
-| Symptom                                          | Likely Cause                   | Resolution                                                                                     |
-| ------------------------------------------------ | ------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `listen tcp :8443: bind: address already in use` | Port conflict                  | Check `ss -tlnp \| grep 8443`, stop the conflicting process, or change `listen` in config.yaml |
-| `failed to load keytab`                          | Keytab missing or unreadable   | Verify `keytab_path` in config.yaml, check file permissions (`chmod 600`)                      |
-| `failed to load TLS certificate`                 | Cert/key missing or mismatched | Verify paths in config.yaml, regenerate if needed                                              |
-| `failed to parse config`                         | YAML syntax error              | Validate YAML syntax: `python3 -c "import yaml; yaml.safe_load(open('config.yaml'))"`          |
+| Symptom                                                                                     | Likely Cause                   | Resolution                                                                                                                                                                    |
+| ------------------------------------------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `listen tcp :8443: bind: address already in use`                                            | Port conflict                  | Check `ss -tlnp \| grep 8443`, stop the conflicting process, or change `listen` in config.yaml                                                                                |
+| `failed to load keytab`                                                                     | Keytab missing or unreadable   | Verify `keytab_path` in config.yaml, check file permissions (`chmod 600`)                                                                                                     |
+| `failed to load TLS certificate`                                                            | Cert/key missing or mismatched | Verify paths in config.yaml, regenerate if needed                                                                                                                             |
+| `failed to parse config`                                                                    | YAML syntax error              | Validate YAML syntax: `python3 -c "import yaml; yaml.safe_load(open('config.yaml'))"`                                                                                         |
+| `http2: TLSConfig.CipherSuites is missing an HTTP/2-required AES_128_GCM_SHA256 cipher ...` | cerberus-api 0.18.0 bug        | Upgrade to 0.18.1 or later, which serves HTTP/1.1 only. No configuration change avoids it: HTTP/2 over TLS 1.2 requires AES-128-GCM, which the CNSA 1.0 suite list leaves out |
 
 ### Enclave Won't Launch
 

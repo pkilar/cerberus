@@ -300,21 +300,7 @@ func main() {
 	}
 
 	// --- 5. Define the HTTP server with authentication middleware ---
-	httpServer := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           server.Router(), // The router now includes the middleware
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		// WriteTimeout must exceed the per-/sign budget (api.SignTimeout) so a
-		// legitimately slow signing round trip is not truncated mid-response:
-		// the handler's own context deadline (SignTimeout) governs and aborts
-		// observably, while this connection-level write deadline stays a
-		// backstop above it. ReadHeaderTimeout/ReadTimeout cover slow-loris on
-		// the request side.
-		WriteTimeout: api.SignTimeout + 10*time.Second,
-		IdleTimeout:  60 * time.Second,
-		TLSConfig:    serverTLSConfig(),
-	}
+	httpServer := newHTTPSServer(cfg.Listen, server.Router())
 
 	// The certificate is the operator's, so a key outside CNSA 1.0 is a
 	// warning, never a refusal. A file that cannot be read is left to
