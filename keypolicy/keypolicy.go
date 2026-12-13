@@ -13,7 +13,6 @@
 package keypolicy
 
 import (
-	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -21,6 +20,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"strings"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -77,20 +77,34 @@ var approvedSSHTypes = map[string]bool{
 }
 
 // ParseUserKey parses the public key a client asked to have certified. The
-// input must be exactly one authorized_keys line (an optional comment and
-// trailing newline aside): options and further data are refused rather than
-// dropped, so what is certified is what was sent. A key of an unapproved type
-// or size returns a *NotApprovedError; any other error means the input is
-// malformed.
+// input must be exactly one authorized_keys line: a key type, the key and an
+// optional comment, ended by at most one line ending (LF or CRLF, since cssh
+// sends the .pub file as it is). Leading or trailing blanks, an earlier junk or
+// comment line, a later line (an empty one too) and an options prefix are all refused
+// rather than skipped or dropped, so what is certified is what was sent. A key
+// of an unapproved type or size returns a *NotApprovedError; any other error
+// means the input is malformed.
 func ParseUserKey(s string) (ssh.PublicKey, error) {
-	pub, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(s))
+	// ssh.ParseAuthorizedKey skips lines it cannot parse and returns the rest of
+	// the input, so the single-line shape is enforced before it runs.
+	line, terminated := strings.CutSuffix(s, "\n")
+	if terminated {
+		line = strings.TrimSuffix(line, "\r")
+	}
+	if strings.ContainsAny(line, "\r\n") {
+		return nil, errors.New("public key must be exactly one line")
+	}
+	if line != strings.Trim(line, " \t") {
+		return nil, errors.New("public key must not have leading or trailing whitespace")
+	}
+	pub, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(line))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse public key: %w", err)
 	}
 	if len(options) > 0 {
 		return nil, errors.New("public key must not carry SSH options")
 	}
-	if len(bytes.TrimSpace(rest)) > 0 {
+	if len(rest) > 0 {
 		return nil, errors.New("public key must not carry trailing data")
 	}
 	if !approvedSSHTypes[pub.Type()] {

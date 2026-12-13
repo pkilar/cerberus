@@ -856,7 +856,7 @@ GET /metrics
 
 - **No authentication required.** Standard Prometheus exposition format from `promhttp.Handler()`.
 - Exposes `cerberus_sign_*` and `cerberus_enclave_errors_total` (request-path counters), plus the enclave-resource series populated by the background poller in `EnclaveMetricsCollector`:
-  - `cerberus_sign_requests_total` carries an `outcome` label. The key-validation outcomes are `invalid_key` (malformed key, options or trailing data; HTTP 400 `Invalid SSH key`) and `key_not_approved` (a well-formed key outside the CNSA 1.0 key policy; HTTP 400 `SSH key not accepted: ...`). A sustained `key_not_approved` rate means clients still send Ed25519, ECDSA P-256 or RSA-2048 keys.
+  - `cerberus_sign_requests_total` carries an `outcome` label. The key-validation outcomes are `invalid_key` (malformed key, options, extra lines before or after the key, or leading/trailing blanks; HTTP 400 `Invalid SSH key`) and `key_not_approved` (a well-formed key outside the CNSA 1.0 key policy; HTTP 400 `SSH key not accepted: ...`). A sustained `key_not_approved` rate means clients still send Ed25519, ECDSA P-256 or RSA-2048 keys.
   - `cerberus_enclave_cpu_seconds_total{mode="user|nice|system|idle|iowait|irq|softirq"}` - counter, seconds.
   - `cerberus_enclave_memory_bytes{type="total|available|free|buffers|cached"}` - gauge, bytes.
   - `cerberus_enclave_metrics_scrape_errors_total` - counter; increments on every failed VSOCK probe.
@@ -1145,7 +1145,7 @@ EIF builds can be done on any build host that has Go, Docker (with `buildx`), `n
 | `validity duration exceeds maximum allowed 24h` | Requested validity too long          | Reduce `validity` in config.yaml to ≤ 24h                                                   |
 | `failed to parse public key`                    | Malformed SSH public key in request  | Verify the key is a valid SSH public key (e.g., `ssh-keygen -l -f key.pub`)                 |
 | `SSH key not accepted: ... is not an approved key` (HTTP 400, metric `key_not_approved`) | The submitted key is Ed25519, ECDSA P-256, RSA below 3072 bits, a FIDO security key (`sk-*`) or another type outside CNSA 1.0 | The user generates an approved key: `ssh-keygen -t ecdsa -b 384`. `cssh` does this on its own when `~/.ssh/id_ecdsa` is absent; one that points `CSSH_PUBKEY` at an old key must change it. `sign.key.not_approved` in the API log names who sends them |
-| `Invalid SSH key` (HTTP 400, metric `invalid_key`) | The key is malformed, carries `authorized_keys` options, or has trailing data | Send exactly one bare public key line (`ssh-keygen -l -f key.pub` must accept it) |
+| `Invalid SSH key` (HTTP 400, metric `invalid_key`) | The key is malformed, carries `authorized_keys` options, or is not exactly one line (junk or comment lines before it, further lines after it, leading/trailing blanks) | Send exactly one bare public key line (`ssh-keygen -l -f key.pub` must accept it) |
 | `Signing failed` (HTTP 500)                     | Generic signing error                | Check API logs for details; enclave may be unresponsive                                     |
 
 ### Authentication Failures

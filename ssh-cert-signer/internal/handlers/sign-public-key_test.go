@@ -210,7 +210,7 @@ func TestSignPublicKey(t *testing.T) {
 				Validity:   "1h",
 			},
 			expectError: true,
-			errorMsg:    "trailing data",
+			errorMsg:    "exactly one line",
 		},
 		{
 			name:   "empty SSH key",

@@ -160,7 +160,22 @@ func TestParseUserKey(t *testing.T) {
 		{name: "sk-ed25519 (FIDO)", in: skEd25519Key(t), refused: ssh.KeyAlgoSKED25519},
 		{name: "garbage", in: "not a key", wantErr: "failed to parse public key"},
 		{name: "options prefix", in: "no-pty " + p384, wantErr: "must not carry SSH options"},
-		{name: "trailing data", in: strings.TrimSpace(p384) + " comment\nssh-rsa AAAA", wantErr: "must not carry trailing data"},
+		{name: "trailing data", in: strings.TrimSpace(p384) + " comment\nssh-rsa AAAA", wantErr: "exactly one line"},
+		{name: "with comment and newline", in: strings.TrimSpace(p384) + " user@host\n"},
+		{name: "with comment, no newline", in: strings.TrimSpace(p384) + " user@host"},
+		{name: "crlf terminated", in: strings.TrimSpace(p384) + " user@host\r\n"},
+		{name: "junk line before key", in: "garbage line\n" + p384, wantErr: "exactly one line"},
+		{name: "comment line before key", in: "# comment\n" + p384, wantErr: "exactly one line"},
+		{name: "second key after key", in: p384 + p384, wantErr: "exactly one line"},
+		{name: "blank line before key", in: "\n" + p384, wantErr: "exactly one line"},
+		{name: "bare CR inside", in: "x\r" + p384, wantErr: "exactly one line"},
+		{name: "options with quotes", in: `command="x" ` + p384, wantErr: "must not carry SSH options"},
+		{name: "leading space", in: " " + p384, wantErr: "whitespace"},
+		{name: "leading tab", in: "\t" + p384, wantErr: "whitespace"},
+		{name: "trailing space", in: strings.TrimSpace(p384) + " c \n", wantErr: "whitespace"},
+		{name: "two trailing newlines", in: p384 + "\n", wantErr: "exactly one line"},
+		{name: "trailing CR only", in: strings.TrimSpace(p384) + "\r", wantErr: "exactly one line"},
+		{name: "trailing LF CR", in: p384 + "\r", wantErr: "exactly one line"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
