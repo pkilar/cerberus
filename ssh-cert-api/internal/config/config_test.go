@@ -2021,6 +2021,31 @@ func TestValidate_OAuth(t *testing.T) {
 			wantErr: "must be an absolute URL",
 		},
 		{
+			name:    "cleartext issuer on a non-loopback host",
+			mutate:  func(c *Config) { c.OAuth.Issuer = "http://idp.example.com" },
+			wantErr: "oauth.issuer",
+		},
+		{
+			name:    "cleartext issuer on a private address",
+			mutate:  func(c *Config) { c.OAuth.Issuer = "http://10.0.0.5:8080" },
+			wantErr: "oauth.issuer",
+		},
+		{
+			name:    "cleartext issuer on a host merely starting with localhost",
+			mutate:  func(c *Config) { c.OAuth.Issuer = "http://localhost.example.com" },
+			wantErr: "oauth.issuer",
+		},
+		{
+			name:    "non-http scheme even on loopback",
+			mutate:  func(c *Config) { c.OAuth.Issuer = "ftp://localhost" },
+			wantErr: "oauth.issuer",
+		},
+		{name: "https issuer", mutate: func(c *Config) { c.OAuth.Issuer = "https://idp.example.com/realms/main" }},
+		{name: "cleartext issuer on localhost", mutate: func(c *Config) { c.OAuth.Issuer = "http://localhost:8080" }},
+		{name: "cleartext issuer on 127.0.0.1", mutate: func(c *Config) { c.OAuth.Issuer = "http://127.0.0.1:8080" }},
+		{name: "cleartext issuer on 127.0.0.2", mutate: func(c *Config) { c.OAuth.Issuer = "http://127.0.0.2:8080" }},
+		{name: "cleartext issuer on ::1", mutate: func(c *Config) { c.OAuth.Issuer = "http://[::1]:8080" }},
+		{
 			name:    "no audiences",
 			mutate:  func(c *Config) { c.OAuth.Audiences = nil },
 			wantErr: "no audiences",
@@ -2173,11 +2198,11 @@ func TestWarnings_OAuth(t *testing.T) {
 	}{
 		{name: "no warnings on baseline", mutate: func(c *Config) {}, want: nil},
 		{
-			name:   "http issuer",
-			mutate: func(c *Config) { c.OAuth.Issuer = "http://idp.example.com" },
+			name:   "loopback http issuer",
+			mutate: func(c *Config) { c.OAuth.Issuer = "http://127.0.0.1:8080" },
 			want: []Warning{{
 				Kind:   WarnOAuthIssuerNotHTTPS,
-				Detail: `oauth.issuer "http://idp.example.com" is not https://; discovery and JWKS are fetched over an unauthenticated channel`,
+				Detail: `oauth.issuer "http://127.0.0.1:8080" is not https://; discovery and JWKS are fetched over an unauthenticated channel`,
 			}},
 		},
 		{

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -46,6 +47,29 @@ const (
 	// every enclave connect in enforce mode, so this is never silent.
 	KindLSMPinRefreshed Kind = "lsm_pin_refreshed"
 )
+
+// highPriority reports whether alerts of this kind use AsyncShipper's reserved
+// lane: the two kinds that say "the detection or enforcement you rely on is gone
+// or interfered with". Producers (every call site in vsockwatch/ and cmd/):
+//
+//   - KindDetectorTamper, via NewTamperAlert: TamperWatch (auditd rule removed),
+//     the ring-buffer drop monitor (vsockwatch/ebpf/drops.go, one alert per poll
+//     in which the kernel dropped events), and cmd/cerberus-vsock-watch's
+//     detector-stopped and all-detectors-down reports.
+//   - KindLSMEnforcementDown, via NewLSMEnforcementDownAlert: main's
+//     lsmEnforceFatal, once per process.
+//
+// Not all of those are rare: the drop monitor's rate follows the connect rate,
+// which an unprivileged local process drives, and each alert carries new counts.
+// The lane therefore COALESCES (priorityLane): one pending alert per kind,
+// detector and reason-with-digits-normalised, latest wins, so a flood occupies
+// one slot and cannot crowd out the others. KindVSockLSMBlock is deliberately
+// NOT here even when it records an actual denial: it is emitted per denied
+// connect, with a different pid each time, so it would be a flood of distinct
+// keys.
+func (k Kind) highPriority() bool {
+	return k == KindDetectorTamper || k == KindLSMEnforcementDown
+}
 
 // Alert is the structured payload shipped on every alert-worthy Event or
 // detector-tampering condition. Fields are exported so it marshals cleanly
@@ -185,6 +209,92 @@ func NewLSMPinRefreshedAlert(oldID, newID uint64) Alert {
 	}
 }
 
+// maxAlertRedirects bounds how many redirects the webhook and heartbeat clients
+// follow (net/http's default is 10).
+const maxAlertRedirects = 3
+
+// ValidateAlertURL checks a webhook or heartbeat URL: it must be absolute and
+// https; http is accepted only when the host is "localhost" or a loopback IP
+// literal (127.0.0.0/8, ::1), where nothing crosses a network. name is the flag
+// it came from and is the only operator text echoed back: the URL itself can
+// carry a token in its path, so an error never contains more than the scheme
+// and host. The empty string is valid (the feature is off).
+func ValidateAlertURL(name, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		// The *url.Error text quotes the whole URL: say nothing of it.
+		return fmt.Errorf("vsockwatch: %s is not a valid URL", name)
+	}
+	host := u.Hostname()
+	if u.Scheme == "" || host == "" {
+		return fmt.Errorf("vsockwatch: %s must be an absolute https URL (got scheme %q, host %q)", name, u.Scheme, host)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(host) {
+			return nil
+		}
+	}
+	return fmt.Errorf("vsockwatch: %s must be an https URL; http is accepted only for localhost or a loopback IP address "+
+		"(got scheme %q, host %q)", name, u.Scheme, host)
+}
+
+// isLoopbackHost reports whether host (a URL Hostname: no port, no brackets) is
+// "localhost" or a loopback IP literal.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+// isLoopbackHTTP reports whether u is an http URL to a loopback host.
+func isLoopbackHTTP(u *url.URL) bool {
+	return u.Scheme == "http" && isLoopbackHost(u.Hostname())
+}
+
+// checkAlertRedirect is the CheckRedirect policy of the webhook and heartbeat
+// clients: follow at most maxAlertRedirects redirects, and only to https. The
+// one exception keeps a loopback-http receiver (a local relay) working: a
+// request that started as loopback http may be redirected to another loopback
+// http URL. Anything else, in particular a downgrade from https, is refused so
+// the alert (or the ping) cannot be re-sent in cleartext. The error names the
+// target's scheme and host only; its path can be a token.
+func checkAlertRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > maxAlertRedirects {
+		return fmt.Errorf("vsockwatch: stopped after %d redirects", maxAlertRedirects)
+	}
+	if req.URL.Scheme == "https" {
+		return nil
+	}
+	if len(via) > 0 && isLoopbackHTTP(via[0].URL) && isLoopbackHTTP(req.URL) {
+		return nil
+	}
+	return fmt.Errorf("vsockwatch: refusing redirect to %s://%s: only https redirects are followed",
+		req.URL.Scheme, req.URL.Host)
+}
+
+// withAlertRedirectPolicy returns c with checkAlertRedirect installed, unless c
+// already has its own CheckRedirect. A nil c yields a fresh client. c itself is
+// never modified.
+func withAlertRedirectPolicy(c *http.Client) *http.Client {
+	if c == nil {
+		return &http.Client{CheckRedirect: checkAlertRedirect}
+	}
+	if c.CheckRedirect != nil {
+		return c
+	}
+	clone := *c
+	clone.CheckRedirect = checkAlertRedirect
+	return &clone
+}
+
 // Shipper delivers an Alert somewhere. Multiple Shippers are combined via
 // Shippers so that no single delivery channel is a single point of failure —
 // see docs/vsock-connect-detection.md §4.2 ("send-alert-first, log-second").
@@ -318,7 +428,7 @@ func (w WebhookShipper) Ship(ctx context.Context, a Alert) error {
 	if client == nil {
 		client = &http.Client{Timeout: webhookTimeout}
 	}
-	resp, err := client.Do(req)
+	resp, err := withAlertRedirectPolicy(client).Do(req)
 	if err != nil {
 		return fmt.Errorf("vsockwatch: webhook delivery failed: %w", redactURLError(err))
 	}

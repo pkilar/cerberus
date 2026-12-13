@@ -307,6 +307,11 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
   you a cert for your own uid and connects you to your own account. It applies
   only to a single-principal certificate; with several principals there is no
   one account to choose, so the login name is left alone and `cssh` says why.
+  The principal is taken from the certificate, so it must be a plain login name:
+  1 to 255 characters from `A-Z a-z 0-9 _ . @ -`, starting with a letter, digit
+  or `_`. Anything else (a leading `-`, a space, `;`, `$(...)`, ...) makes `cssh`
+  stop with `the certificate's principal is not a usable login name` and run no
+  `ssh` at all; it does not fall back to the name you typed.
 - **Principal switching.** A cert issued for `principalA` cannot authenticate
   as `principalB`, so `cssh alice@host` then `cssh deploy@host` (both in one
   Cerberus group) transparently re-signs on the switch instead of reusing
@@ -353,6 +358,7 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 | ssh asks for a password                                     | The cert was issued for a different principal than the SSH login name. Use `--principals <login>`.     |
 | `cssh: the public key path must end in .pub; ...`          | `CSSH_PUBKEY`/`--pubkey` names a file without the `.pub` suffix, usually the private key. Pass the `.pub` file. |
 | `cssh: <path> is not a single-line public key ...`          | The file is not exactly one `<type> <base64> [comment]` line, or it mentions `PRIVATE KEY`. `cssh` uploads the file as is, so it refuses anything else before sending. |
+| `cssh: the certificate's principal is not a usable login name: ...` | The group sets `login_as_issued` and the issued principal holds characters outside `A-Za-z0-9_.@-` (or is over 255 characters). Fix the principal or the mapping target in the server config. |
 | `cssh: OIDC auth needs CSSH_OIDC_ISSUER and CSSH_OIDC_CLIENT_ID` | `CSSH_AUTH=oidc`/`--oauth` but the issuer/client aren't set. Set them (see [OIDC authentication](#oidc-authentication-device-flow)). |
 | `cssh: issuer advertises no device_authorization_endpoint`  | The IdP's discovery doc lacks device-grant support, or the client isn't allowed to use it. Enable the device flow for the client. |
 | `cssh: device code expired ...`                             | You didn't approve in the browser in time (at most 30 minutes, whatever the IdP offered). Run `cssh --oauth` again. |

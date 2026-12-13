@@ -178,6 +178,10 @@ observability_http:
 #
 #   - `issuer` is the OIDC issuer URL; its /.well-known/openid-configuration is
 #     fetched at startup and the API refuses to start if it is unreachable.
+#     It must be an https:// URL; http:// is accepted only for localhost or a
+#     loopback address (local development) and is refused at config load for any
+#     other host. The advertised `jwks_uri` must be https too (unless the issuer
+#     itself is http), and a redirect from https to http is never followed.
 #   - `audiences` is the set of acceptable `aud` values (this service's client
 #     ID / identifier at the IdP). A token must carry at least one of them.
 #   - `username_claim` selects the claim used as the short uid (default "sub";

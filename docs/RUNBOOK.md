@@ -249,7 +249,7 @@ Tokens are validated **entirely offline**: the issuer's JWKS is discovered at st
 | Key | Meaning | Default |
 | --------------- | ------------------------------------------------------------------ | ------------- |
 | `enabled` | Turn OIDC bearer auth on | `false` |
-| `issuer` | OIDC issuer URL (discovery base); startup fails fast if unreachable | — (required) |
+| `issuer` | OIDC issuer URL (discovery base); must be `https://` (`http://` only for `localhost` or a loopback address, refused at config load otherwise); the discovered `jwks_uri` must be https as well; startup fails fast if unreachable | — (required) |
 | `audiences` | Acceptable `aud` values; a token must carry at least one | — (required) |
 | `username_claim` | Claim used as the short uid | `sub` |
 | `groups_claim` | Claim (JSON array) matched against `oidc_groups:` | `groups` |

@@ -18,9 +18,9 @@ jobs:
       matrix:
         module: [".", "ssh-cert-api", "ssh-cert-signer"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           cache-dependency-path: ${{ matrix.module }}/go.sum
@@ -47,14 +47,14 @@ jobs:
       matrix:
         module: [".", "ssh-cert-api", "ssh-cert-signer"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           cache-dependency-path: ${{ matrix.module }}/go.sum
 
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           # Pinned so a surprise upstream rule release can't red a PR.
           # Dependabot's github-actions ecosystem bumps this PR-by-PR.
@@ -86,15 +86,20 @@ jobs:
       matrix:
         module: [".", "ssh-cert-api", "ssh-cert-signer"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           cache-dependency-path: ${{ matrix.module }}/go.sum
 
+      # Pinned so a new govulncheck release cannot change what this job runs
+      # without a reviewed commit. The pin covers the scanner only: it reads the
+      # live vulnerability database (vuln.go.dev) on every run, so new advisories
+      # still fail the job. Refresh with:
+      #   go list -m -versions golang.org/x/vuln   (from an empty scratch module)
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Run govulncheck
         working-directory: ${{ matrix.module }}
@@ -104,9 +109,9 @@ jobs:
     name: gosec
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: |
@@ -172,7 +177,7 @@ jobs:
             clang-18=1:18.1.3-1ubuntu1 llvm-18=1:18.1.3-1ubuntu1 make libc6-dev linux-libc-dev ca-certificates
           clang-18 --version
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rebuild and compare
         run: make vsock-watch-bpf-check BPF_CLANG=clang-18 BPF_LLVM_STRIP=llvm-strip-18 BPF_LLVM_OBJDUMP=llvm-objdump-18
@@ -186,7 +191,7 @@ jobs:
     name: cssh client tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install zsh
         run: sudo apt-get update && sudo apt-get install -y zsh

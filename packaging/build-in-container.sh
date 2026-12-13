@@ -21,6 +21,10 @@
 # The engine is podman when it is installed, else docker. CONTAINER_ENGINE=podman
 # or CONTAINER_ENGINE=docker picks one explicitly (CI pins docker).
 #
+# Of the caller's environment only the proxy variables (http_proxy, https_proxy,
+# ftp_proxy, no_proxy, upper-case forms too) and GOPROXY reach the container, so a
+# stray GOSUMDB/GONOSUMDB/GOPRIVATE/GOFLAGS cannot weaken the Go toolchain download.
+#
 # usage: build-in-container.sh <target-id> [--lint] [--out DIR] [--dry-run]
 #                              [--site DIR]
 set -eu
@@ -316,13 +320,22 @@ fi
 EOF
 )
 
-# Proxy variables are forwarded by NAME, never by value: `-e VAR` takes the
-# value from this process's environment, so a proxy URL carrying credentials
-# never appears in a command line, in ps output, or in a build log.
+# Environment forwarded into the build container, by NAME, never by value: `-e VAR`
+# takes the value from this process's environment, so a proxy URL carrying
+# credentials never appears in a command line, in ps output, or in a build log.
+#
+# Network variables only: the usual proxy set, plus GOPROXY, because a module or
+# toolchain mirror is a legitimate site arrangement and the content it serves is
+# still verified. No other Go variable is forwarded. %build runs GOTOOLCHAIN=auto,
+# which downloads the Go toolchain inside the container and checks it against the
+# checksum database; GOSUMDB, GONOSUMDB, GOPRIVATE, GOINSECURE and an arbitrary
+# GOFLAGS (-insecure, -mod=mod, -toolexec) in the caller's shell can each switch
+# that verification off or change what is built. The recipes set their own values
+# for the ones they depend on.
 ENV_ARGS=""
 for v in http_proxy https_proxy ftp_proxy no_proxy \
          HTTP_PROXY HTTPS_PROXY FTP_PROXY NO_PROXY \
-         GOPROXY GOSUMDB GONOSUMDB GOPRIVATE GOFLAGS; do
+         GOPROXY; do
 	eval "val=\${$v:-}"
 	[ -n "$val" ] && ENV_ARGS="$ENV_ARGS -e $v"
 done

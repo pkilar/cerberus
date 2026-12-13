@@ -142,9 +142,9 @@ func run() int {
 	username := flag.String("username", envDefault("CERBERUS_VSOCK_WATCH_USERNAME", "cerberus"), "expected service account ssh-cert-api runs as")
 	unit := flag.String("unit", envDefault("CERBERUS_VSOCK_WATCH_UNIT", "cerberus-api.service"), "systemd unit whose cgroup ssh-cert-api runs under (best-effort check)")
 	auditLogPath := flag.String("audit-log", envDefault("CERBERUS_VSOCK_WATCH_AUDIT_LOG", "/var/log/audit/audit.log"), "path to the auditd log to tail")
-	webhookURL := flag.String("webhook-url", envDefault("CERBERUS_VSOCK_WATCH_WEBHOOK_URL", ""), "out-of-band alert webhook URL (independent of the log pipeline); Slack Incoming Webhook URLs (hooks.slack.com) are auto-detected and formatted correctly")
+	webhookURL := flag.String("webhook-url", envDefault("CERBERUS_VSOCK_WATCH_WEBHOOK_URL", ""), "out-of-band alert webhook URL, https (http only for localhost/loopback; independent of the log pipeline); Slack Incoming Webhook URLs (hooks.slack.com) are auto-detected and formatted correctly")
 	webhookFormat := flag.String("webhook-format", envDefault("CERBERUS_VSOCK_WATCH_WEBHOOK_FORMAT", ""), `webhook payload format: "" (auto-detect from URL, default), "slack" (force Slack's {"text": ...} shape — use for a Slack-compatible receiver whose URL isn't hooks.slack.com, e.g. Mattermost), or "generic" (force the raw Alert JSON)`)
-	heartbeatURL := flag.String("heartbeat-url", envDefault("CERBERUS_VSOCK_WATCH_HEARTBEAT_URL", ""), "external dead-man's-switch heartbeat endpoint")
+	heartbeatURL := flag.String("heartbeat-url", envDefault("CERBERUS_VSOCK_WATCH_HEARTBEAT_URL", ""), "external dead-man's-switch heartbeat endpoint, https (http only for localhost/loopback)")
 	heartbeatInterval := flag.Duration("heartbeat-interval", env.Duration("CERBERUS_VSOCK_WATCH_HEARTBEAT_INTERVAL", 60*time.Second), "how often to ping heartbeat-url")
 	tamperCheckInterval := flag.Duration("tamper-check-interval", env.Duration("CERBERUS_VSOCK_WATCH_TAMPER_CHECK_INTERVAL", 30*time.Second), "how often to verify the auditd rule is still installed")
 	disableEBPF := flag.Bool("disable-ebpf", env.Bool("CERBERUS_VSOCK_WATCH_DISABLE_EBPF", false), "run only the auditd detector (for hosts where the eBPF probe can't load — see docs/vsock-connect-detection.md §7)")
@@ -202,6 +202,19 @@ func run() int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
+	}
+
+	// Both URLs carry alerts or the dead-man's-switch ping off the host: refuse a
+	// cleartext or malformed one before anything starts. The error names the
+	// flag and never the URL (its path can be a token).
+	for _, u := range []struct{ flag, val string }{
+		{"--webhook-url (CERBERUS_VSOCK_WATCH_WEBHOOK_URL)", *webhookURL},
+		{"--heartbeat-url (CERBERUS_VSOCK_WATCH_HEARTBEAT_URL)", *heartbeatURL},
+	} {
+		if err := vsockwatch.ValidateAlertURL(u.flag, u.val); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
 	}
 
 	// shippers is the synchronous, both-channels-at-once path used by the

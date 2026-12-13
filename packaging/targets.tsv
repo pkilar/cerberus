@@ -29,10 +29,23 @@
 # CI builds every row on every listed architecture: .github/workflows/packages.yml
 # reads this file through `targets.sh json`, so a new row is a new CI leg.
 #
+# Every image is pinned to its multi-arch INDEX digest (`name:tag@sha256:...`),
+# so a release build cannot change with a registry's idea of "latest". The tag
+# stays for readability only: with a digest present the engine resolves the digest
+# and ignores the tag. The index digest -- not a per-architecture manifest digest --
+# is what lets amd64 and arm64 hosts each pull their own image from one reference.
+#
+# To refresh one row (review the new digest, and check that the index still lists
+# every architecture in the arches column, before committing):
+#   docker buildx imagetools inspect <name:tag>      # "Digest:" is the index digest
+#   podman manifest inspect <name:tag>               # lists the per-arch entries
+# A pin is a decision: refreshing it picks up the distribution's security updates,
+# so do it on a schedule, not only when a build breaks.
+#
 # id              format  image                                        arches
-fedora            rpm     registry.fedoraproject.org/fedora:latest     amd64,arm64
-rhel9             rpm     registry.access.redhat.com/ubi9/ubi          amd64,arm64
-rhel10            rpm     registry.access.redhat.com/ubi10/ubi         amd64,arm64
-amazonlinux2023   rpm     public.ecr.aws/amazonlinux/amazonlinux:2023  amd64,arm64
-debian-bookworm   deb     docker.io/library/golang:1.26-bookworm       amd64,arm64
-arch              arch    docker.io/library/archlinux:latest           amd64
+fedora            rpm     registry.fedoraproject.org/fedora:latest@sha256:9e74c1bcea5afb52fea10ec755be5bb08454d4bcd8df496df82789d59129d725  amd64,arm64
+rhel9             rpm     registry.access.redhat.com/ubi9/ubi:latest@sha256:b53a088876cc7b894a4facb45f9e9833bd13f33c017208932ad24d263314c7b9  amd64,arm64
+rhel10            rpm     registry.access.redhat.com/ubi10/ubi:latest@sha256:ded6adfa7b51d83bb97f5584dca763f72f4a9c3aa2fb3a210f17c3195159ad07  amd64,arm64
+amazonlinux2023   rpm     public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:9de81335e303741c2ec502a073ab4a4f8c81f0fca8c9e69331c60f93960d9072  amd64,arm64
+debian-bookworm   deb     docker.io/library/golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff  amd64,arm64
+arch              arch    docker.io/library/archlinux:latest@sha256:7ce4d7b3fadf988721f261c0905557907eaa30f6edc3ada279b0515cdfe567bc  amd64

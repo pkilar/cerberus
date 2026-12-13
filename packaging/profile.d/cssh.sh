@@ -241,6 +241,19 @@ _cssh_pubkey_file_ok() {
     return 0
 }
 
+# _cssh_login_name_ok succeeds when $1 is usable as an ssh login name taken from
+# a certificate: 1 to 255 characters from [A-Za-z0-9_.@-], not starting with
+# . @ or - (so it can never be read as an ssh option). The character lists are
+# spelled out rather than written as ranges so the result does not depend on the
+# locale's collation order, in bash or zsh.
+_cssh_login_name_ok() {
+    case "$1" in
+        ''|[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) return 1 ;;
+        *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.@-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 255 ]
+}
+
 # _cssh_clamp_int prints a non-negative integer bounded to [min, max]: the value
 # itself when it is all digits, else the default. Leading zeros are dropped (so
 # later arithmetic never reads them as octal) and an absurdly long digit string
@@ -1197,6 +1210,15 @@ EOF
         fi
     fi
     if [ -n "$login_as" ]; then
+        # The principal is the server's to choose and goes to ssh as an option
+        # value, where a ProxyCommand or Match exec template may expand it. Do not
+        # connect with anything but a plain name, and do not quietly fall back to
+        # the name the user typed either: the cert is not what they asked for.
+        if ! _cssh_login_name_ok "$login_as"; then
+            printf "cssh: the certificate's principal is not a usable login name: %s\n" \
+                "$(printf '%s' "$login_as" | _cssh_clean_line)" >&2
+            return 1
+        fi
         # -o User= outranks both `user@host` and a later -l, so the user's own
         # arguments are left untouched. Prepending keeps a single ssh call.
         local resolved_login

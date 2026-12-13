@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -364,5 +366,228 @@ func TestSlackPayload_ShowsSuppressedRepeatsAndTarget(t *testing.T) {
 	}
 	if strings.Contains(slackPayload(Alert{Kind: KindVSockAnomaly, Severity: "critical"}).Text, "Suppressed") {
 		t.Error("a zero SuppressedRepeats must not render a line")
+	}
+}
+
+func TestValidateAlertURL(t *testing.T) {
+	tests := []struct {
+		name string
+		url  string
+		ok   bool
+	}{
+		{"empty means the feature is off", "", true},
+		{"https", "https://hooks.slack.com/services/T000/B000/xxxx", true},
+		{"https with port", "https://alerts.example.com:8443/hook", true},
+		{"http loopback v4", "http://127.0.0.1:9000/hook", true},
+		{"http loopback v4 elsewhere in 127/8", "http://127.1.2.3/hook", true},
+		{"http loopback v6", "http://[::1]:9000/hook", true},
+		{"http localhost", "http://localhost:9000/hook", true},
+		{"http LOCALHOST (case-insensitive)", "http://LocalHost/hook", true},
+		{"https loopback", "https://127.0.0.1/hook", true},
+
+		{"http non-loopback host", "http://example.com/hook", false},
+		{"http private address", "http://10.0.0.5/hook", false},
+		{"http host that merely starts with localhost", "http://localhost.example.com/hook", false},
+		{"http unspecified address", "http://0.0.0.0/hook", false},
+		{"http link-local metadata address", "http://169.254.169.254/hook", false},
+		{"ftp", "ftp://example.com/hook", false},
+		{"scheme-less host", "example.com/hook", false},
+		{"relative path", "/hook", false},
+		{"https without a host", "https:///hook", false},
+		{"https with empty host and port", "https://:443/hook", false},
+		{"unparseable", "https://exa mple.com/hook", false},
+		{"file", "file:///etc/passwd", false},
+		{"javascript", "javascript:alert(1)", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateAlertURL("--webhook-url", tt.url)
+			if tt.ok && err != nil {
+				t.Fatalf("ValidateAlertURL(%q) = %v, want nil", tt.url, err)
+			}
+			if !tt.ok && err == nil {
+				t.Fatalf("ValidateAlertURL(%q) = nil, want an error", tt.url)
+			}
+		})
+	}
+}
+
+// TestValidateAlertURL_ErrorNamesFlagAndNeverLeaksPath: the error must say which
+// flag is wrong and must not echo the URL's path, query or userinfo (Slack-style
+// webhooks carry their token there).
+func TestValidateAlertURL_ErrorNamesFlagAndNeverLeaksPath(t *testing.T) {
+	for _, raw := range []string{
+		"http://example.com/services/T000SECRET/B000SECRET?key=querysecret",
+		"ftp://user:passsecret@example.com/services/T000SECRET",
+		"https://exa mple.com/services/T000SECRET",
+		"/services/T000SECRET",
+	} {
+		err := ValidateAlertURL("--heartbeat-url", raw)
+		if err == nil {
+			t.Fatalf("ValidateAlertURL(%q) = nil, want an error", raw)
+		}
+		if !strings.Contains(err.Error(), "--heartbeat-url") {
+			t.Errorf("error %q does not name the flag", err)
+		}
+		for _, secret := range []string{"T000SECRET", "B000SECRET", "querysecret", "passsecret", "/services/"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error leaks %q: %v", secret, err)
+			}
+		}
+	}
+}
+
+func mustReq(t *testing.T, rawURL string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, rawURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest(%q): %v", rawURL, err)
+	}
+	return req
+}
+
+func TestCheckAlertRedirect(t *testing.T) {
+	https := mustReq(t, "https://alerts.example.com/hook")
+	loop := mustReq(t, "http://127.0.0.1:9000/hook")
+	tests := []struct {
+		name   string
+		target string
+		via    []*http.Request
+		ok     bool
+	}{
+		{"https to https", "https://other.example.com/x", []*http.Request{https}, true},
+		{"https to http is refused", "http://other.example.com/x", []*http.Request{https}, false},
+		{"https to loopback http is refused", "http://127.0.0.1:9000/x", []*http.Request{https}, false},
+		{"https to ftp is refused", "ftp://other.example.com/x", []*http.Request{https}, false},
+		{"loopback http to https", "https://other.example.com/x", []*http.Request{loop}, true},
+		{"loopback http to loopback http", "http://127.0.0.1:9001/x", []*http.Request{loop}, true},
+		{"loopback http to non-loopback http is refused", "http://other.example.com/x", []*http.Request{loop}, false},
+		{"third redirect is followed", "https://other.example.com/x", []*http.Request{https, https, https}, true},
+		{"fourth redirect is refused", "https://other.example.com/x", []*http.Request{https, https, https, https}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkAlertRedirect(mustReq(t, tt.target), tt.via)
+			if tt.ok && err != nil {
+				t.Fatalf("checkAlertRedirect = %v, want nil", err)
+			}
+			if !tt.ok && err == nil {
+				t.Fatal("checkAlertRedirect = nil, want a refusal")
+			}
+			if err != nil && strings.Contains(err.Error(), "/x") {
+				t.Errorf("refusal %q leaks the redirect target's path", err)
+			}
+		})
+	}
+}
+
+// redirectingTLSServer answers every request with a 307 to target and counts
+// the requests it saw.
+func redirectingTLSServer(t *testing.T, target string) (*httptest.Server, *int32) {
+	t.Helper()
+	var hits int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// countingServer is a plain-HTTP loopback server that counts requests.
+func countingServer(t *testing.T) (*httptest.Server, *int32) {
+	t.Helper()
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &hits
+}
+
+// TestWebhookShipper_RefusesRedirectToCleartext: an https receiver that
+// redirects to http must not get the alert re-sent in cleartext.
+func TestWebhookShipper_RefusesRedirectToCleartext(t *testing.T) {
+	plain, plainHits := countingServer(t)
+	tlsSrv, _ := redirectingTLSServer(t, plain.URL+"/SECRETPATH")
+
+	w := WebhookShipper{URL: tlsSrv.URL, Client: tlsSrv.Client()}
+	err := w.Ship(t.Context(), Alert{Kind: KindVSockAnomaly, Severity: "critical"})
+	if err == nil {
+		t.Fatal("Ship followed an https -> http redirect, want a refusal")
+	}
+	if got := atomic.LoadInt32(plainHits); got != 0 {
+		t.Errorf("the cleartext target received %d request(s), want 0", got)
+	}
+	if strings.Contains(err.Error(), "SECRETPATH") {
+		t.Errorf("error leaks the redirect target path: %v", err)
+	}
+}
+
+// TestHeartbeatClient_RefusesRedirectToCleartext is the same for the heartbeat
+// ping.
+func TestHeartbeatClient_RefusesRedirectToCleartext(t *testing.T) {
+	plain, plainHits := countingServer(t)
+	tlsSrv, _ := redirectingTLSServer(t, plain.URL+"/hb")
+
+	err := defaultHeartbeatClient{client: tlsSrv.Client()}.Do(t.Context(), tlsSrv.URL)
+	if err == nil {
+		t.Fatal("heartbeat followed an https -> http redirect, want a refusal")
+	}
+	if got := atomic.LoadInt32(plainHits); got != 0 {
+		t.Errorf("the cleartext target received %d request(s), want 0", got)
+	}
+}
+
+// TestDefaultClients_RefuseOffHostCleartextRedirect: the clients main wires (no
+// injected Client) apply the policy too: a loopback-http receiver may not bounce
+// the request to a non-loopback http host.
+func TestDefaultClients_RefuseOffHostCleartextRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.invalid/hook", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+
+	if err := (WebhookShipper{URL: srv.URL}).Ship(t.Context(), Alert{}); err == nil {
+		t.Error("default webhook client followed a redirect to a non-loopback http host")
+	} else if !strings.Contains(err.Error(), "redirect") {
+		t.Errorf("webhook error = %v, want it to say a redirect was refused", err)
+	}
+	if err := (defaultHeartbeatClient{}).Do(t.Context(), srv.URL); err == nil {
+		t.Error("default heartbeat client followed a redirect to a non-loopback http host")
+	} else if !strings.Contains(err.Error(), "redirect") {
+		t.Errorf("heartbeat error = %v, want it to say a redirect was refused", err)
+	}
+}
+
+// TestClients_FollowAtMostThreeRedirects: three hops work, a fourth is refused.
+func TestClients_FollowAtMostThreeRedirects(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/hop/", func(w http.ResponseWriter, r *http.Request) {
+		n, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/hop/"))
+		if err != nil {
+			http.Error(w, "bad hop", http.StatusBadRequest)
+			return
+		}
+		if n == 0 {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Redirect(w, r, "/hop/"+strconv.Itoa(n-1), http.StatusTemporaryRedirect)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	for _, tt := range []struct {
+		hops int
+		ok   bool
+	}{{0, true}, {3, true}, {4, false}} {
+		url := srv.URL + "/hop/" + strconv.Itoa(tt.hops)
+		werr := (WebhookShipper{URL: url}).Ship(t.Context(), Alert{})
+		herr := (defaultHeartbeatClient{}).Do(t.Context(), url)
+		if (werr == nil) != tt.ok || (herr == nil) != tt.ok {
+			t.Errorf("%d redirect hop(s): webhook err = %v, heartbeat err = %v, want success = %v", tt.hops, werr, herr, tt.ok)
+		}
 	}
 }
