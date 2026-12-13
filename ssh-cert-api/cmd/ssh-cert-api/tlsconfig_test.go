@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -317,6 +318,59 @@ func TestCheckTLSCertKey(t *testing.T) {
 		}
 		if _, ok := errors.AsType[*keypolicy.NotApprovedError](err); ok {
 			t.Errorf("a missing file was reported as an unapproved key: %v", err)
+		}
+	})
+}
+
+// TestCheckTLSKeyPerms verifies the TLS private key is held to the same rule as
+// the keytab: owner-only (0600 or 0400). A group- or world-readable key is a
+// startup refusal naming the path and the accepted modes.
+func TestCheckTLSKeyPerms(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mode    os.FileMode
+		refused bool
+	}{
+		{0o600, false},
+		{0o400, false},
+		{0o640, true},
+		{0o644, true},
+		{0o604, true},
+		{0o660, true},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "key.pem")
+			if err := os.WriteFile(path, []byte("not a real key"), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			if err := os.Chmod(path, tc.mode); err != nil {
+				t.Fatalf("Chmod: %v", err)
+			}
+			err := checkTLSKeyPerms(path)
+			if !tc.refused {
+				if err != nil {
+					t.Fatalf("mode %#o: checkTLSKeyPerms = %v, want nil", tc.mode, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("mode %#o: checkTLSKeyPerms = nil, want a refusal", tc.mode)
+			}
+			for _, want := range []string{path, "0600", "0400"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("mode %#o: error %q does not mention %q", tc.mode, err, want)
+				}
+			}
+		})
+	}
+
+	t.Run("missing file", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "absent.pem")
+		err := checkTLSKeyPerms(path)
+		if err == nil || !strings.Contains(err.Error(), path) {
+			t.Fatalf("checkTLSKeyPerms(missing) = %v, want an error naming %s", err, path)
 		}
 	})
 }

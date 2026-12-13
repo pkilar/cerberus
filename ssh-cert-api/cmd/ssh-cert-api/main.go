@@ -123,6 +123,12 @@ func main() {
 		slog.Warn(w.Kind, attrs...)
 	}
 
+	// The TLS private key lets whoever reads it impersonate the API, so it gets
+	// the same owner-only rule as the keytab, before anything is loaded or dialed.
+	if err := checkTLSKeyPerms(cfg.TlsKey); err != nil {
+		log.Fatalf("Refusing to start: %v", err)
+	}
+
 	// --- 2. Initialize Dependencies ---
 	kerberosAuthenticator, err := auth.NewKerberosAuthenticator(cfg.KeytabPath, cfg.ServicePrincipal)
 	if err != nil {

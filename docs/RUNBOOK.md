@@ -512,7 +512,11 @@ When installed via RPM, files are placed at standard FHS paths:
    sudo chown cerberus:cerberus /etc/cerberus/krb5.keytab
    sudo chmod 600 /etc/cerberus/krb5.keytab
    ```
-3. Place TLS certificate and key (update paths in `config.yaml`).
+3. Place TLS certificate and key (update paths in `config.yaml`). The **private key must be owned by the service user (`cerberus`) with mode `0600` or `0400`**; the API refuses to start if `tls_key` is group- or world-accessible (see [TLS private key permissions](#tls-private-key-permissions)).
+   ```bash
+   sudo chown cerberus:cerberus /etc/cerberus/key.pem
+   sudo chmod 600 /etc/cerberus/key.pem
+   ```
 4. **Place the EIF** at `/usr/share/cerberus/ssh-cert-signer.eif`. *Skip this step if you installed the optional `cerberus-signer-eif` package — it already put the EIF there.* Otherwise build (or copy) the EIF, **renaming on copy** to `ssh-cert-signer.eif`. The RPM is per-architecture, so only one EIF arch is ever valid for a given host — the sysconfig points at a single arch-less path:
    ```bash
    # x86_64 host
@@ -721,6 +725,7 @@ See [RPM Packaging](#rpm-packaging) above. After installing the RPMs, follow the
 2. Place TLS certificate and key:
    ```bash
    scp cert.pem key.pem ec2-user@host:/opt/cerberus/
+   ssh ec2-user@host chmod 600 /opt/cerberus/key.pem   # owner-only, owned by the user running the API
    ```
 3. Place the Kerberos keytab:
    ```bash
@@ -996,10 +1001,16 @@ Use this to move an existing deployment from an Ed25519 (or otherwise non-CNSA 1
 7. Open `cerberus-session` sessions cannot renew across the switch, because renewal requires the same CA key. Users re-run `cssh`. Certificates signed by the old CA stay valid until they expire.
 8. After the longest configured certificate validity has elapsed since the switch, remove the old CA line from every `TrustedUserCAKeys`.
 
+### TLS private key permissions
+
+The API refuses to start (`Refusing to start: tls_key <path> has insecure permissions ...`) when the file named by `tls_key` is readable or writable by group or others, exactly as it does for the keytab. Whoever can read that key can impersonate the API to every client. Required: owned by the service user (`cerberus` in the packaged units), mode `0600` or `0400`.
+
+**Upgrade note:** earlier releases did not check this file. A deployment whose key is group-readable (for example `0640`, `root:cerberus`) stops starting after the upgrade until it is tightened: `sudo chown cerberus:cerberus <tls_key>; sudo chmod 600 <tls_key>`. `make -C ssh-cert-api tls-certs` already writes the key `0600`.
+
 ### Rotating the TLS Certificate
 
 1. Obtain a new TLS certificate and key.
-2. Replace the files at the paths specified in `config.yaml` (`tls_cert`, `tls_key`). Use an ECDSA P-384/P-521 or RSA >= 3072 bit key; any other key still serves but logs `startup.tls_cert.not_approved`. `make -C ssh-cert-api tls-certs` makes a P-384 self-signed certificate for local runs.
+2. Replace the files at the paths specified in `config.yaml` (`tls_cert`, `tls_key`). The new key must be owned by the service user with mode `0600` or `0400`, or the restart below fails. Use an ECDSA P-384/P-521 or RSA >= 3072 bit key; any other key still serves but logs `startup.tls_cert.not_approved`. `make -C ssh-cert-api tls-certs` makes a P-384 self-signed certificate for local runs.
 3. Restart the API service:
    ```bash
    sudo systemctl restart cerberus-api
@@ -1112,6 +1123,7 @@ EIF builds can be done on any build host that has Go, Docker (with `buildx`), `n
 | `listen tcp :8443: bind: address already in use`                                            | Port conflict                  | Check `ss -tlnp \| grep 8443`, stop the conflicting process, or change `listen` in config.yaml                                                                                |
 | `failed to load keytab`                                                                     | Keytab missing or unreadable   | Verify `keytab_path` in config.yaml, check file permissions (`chmod 600`)                                                                                                     |
 | `failed to load TLS certificate`                                                            | Cert/key missing or mismatched | Verify paths in config.yaml, regenerate if needed                                                                                                                             |
+| `Refusing to start: tls_key ... has insecure permissions` | The TLS private key is group- or world-accessible (checked at startup since the release after 0.18.1) | `chown` it to the service user and `chmod 600` (or `400`); see [TLS private key permissions](#tls-private-key-permissions) |
 | `failed to parse config`                                                                    | YAML syntax error              | Validate YAML syntax: `python3 -c "import yaml; yaml.safe_load(open('config.yaml'))"`                                                                                         |
 | `http2: TLSConfig.CipherSuites is missing an HTTP/2-required AES_128_GCM_SHA256 cipher ...` | cerberus-api 0.18.0 bug        | Upgrade to 0.18.1 or later, which serves HTTP/1.1 only. No configuration change avoids it: HTTP/2 over TLS 1.2 requires AES-128-GCM, which the CNSA 1.0 suite list leaves out |
 

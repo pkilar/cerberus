@@ -12,6 +12,7 @@ import (
 
 	"github.com/pkilar/cerberus/keypolicy"
 	"github.com/pkilar/cerberus/ssh-cert-api/internal/api"
+	"github.com/pkilar/cerberus/ssh-cert-api/internal/auth"
 )
 
 // newHTTPSServer is the server main runs with ListenAndServeTLS on the
@@ -98,4 +99,16 @@ func checkTLSCertKey(path string) error {
 		}
 		return keypolicy.Check(cert.PublicKey)
 	}
+}
+
+// checkTLSKeyPerms refuses to start with a TLS private key that anyone but the
+// owner can read: a local user holding it can impersonate the API to every
+// client. It applies the same rule as the keytab and the LDAP bind-password
+// file, and fails with the path and the accepted modes so the operator knows
+// what to change.
+func checkTLSKeyPerms(path string) error {
+	if err := auth.CheckSecretFilePerms(path, "tls_key"); err != nil {
+		return fmt.Errorf("%w (the TLS private key must be mode 0600 or 0400, owned by the service user)", err)
+	}
+	return nil
 }

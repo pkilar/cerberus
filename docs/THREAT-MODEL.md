@@ -595,7 +595,7 @@ from what the operator MUST provide; the deployment column is where most residua
 | CA swap after load | One-shot load gate pins the CA identity on first load; idempotent same-key reload, refuses a different key | Unconditional (independent of the pin); see `main.go` keyLoadGate | VSOCK-3b |
 | `/metrics` & `/health` exposure | Unauthenticated by design | **Network ACL restricting to LB/Prometheus** | EDGE-4, EDGE-5, DOS-3, LOG-3 |
 | Replay protection | In-process gokrb5 replay cache | NTP sync within the clock-skew window; minimize restarts | EDGE-1 |
-| Keytab / TLS key secrecy | Startup permission check (0600/0400) | Filesystem perms after startup; rotation requires restart | EDGE-2 |
+| Keytab / TLS key secrecy | Startup permission check (0600/0400) on the keytab and on `tls_key` (`checkTLSKeyPerms`, `cmd/ssh-cert-api/tlsconfig.go`; `TestCheckTLSKeyPerms`) | Filesystem perms after startup; rotation requires restart | EDGE-2 |
 | LDAP integrity | TLS-capable client; fail-closed | **`ldaps://` + verified TLS (no `InsecureSkipVerify`)** | AUTHZ-7 |
 | OIDC token authenticity (when enabled) | Asymmetric-only alg allowlist (rejects `none`/HS* at load + verify); offline JWKS verify of signature/`iss`/`aud`/`exp`; OIDC authz namespace-isolated to `oidc_groups` (never static/LDAP) | **`https://` issuer with verified TLS; distinct realm label; audience registered at the IdP; network-restrict the bearer edge** | OIDC-1, OIDC-2, OIDC-3, OIDC-5 |
 | Enclave launch integrity | — | Trusted EIF build host; SHA-pinned base image; `REQUIRE_ATTESTATION` set | SC-1, KMS-4 |
