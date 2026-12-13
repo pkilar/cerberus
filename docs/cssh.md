@@ -445,6 +445,14 @@ proof of ownership of the original SSH key take place on your local workstation.
 Keep your local Kerberos ticket or OIDC authentication available. An encrypted
 private key must be unlocked in your local ssh-agent.
 
+The local helper checks the renewed certificate before it hands it on: the CA's
+signature must verify and the certificate must be valid now, in addition to
+carrying the same identity and policy as the original. For an RSA key the
+ownership proof is an `rsa-sha2-512` signature, never the SHA-1 `ssh-rsa` form;
+if the key's signer (for example an old agent) cannot produce that, the renewal
+is refused. The remote `logsh extend` must therefore accept `rsa-sha2-512`
+proofs for RSA keys. ECDSA keys are unaffected.
+
 Renewal never prompts. The workstation helper runs `cssh` without a terminal while
 the session is open, so with OIDC it may use a cached token or refresh it silently,
 but it never starts the interactive device sign-in; a remote peer that can ask for
