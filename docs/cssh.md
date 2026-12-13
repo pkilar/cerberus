@@ -119,6 +119,13 @@ is not removed, because ordinary UTF-8 text is made of such bytes; only a termin
 that is not in UTF-8 mode would act on one. Other UTF-8 text is
 left as it is.
 
+Every network call is bounded: `curl` gets `--connect-timeout 10 --max-time 30`
+(the policy probe a shorter `--max-time 5`), so a slow or unreachable server or
+IdP fails the command instead of hanging the shell. The device flow does not take
+the IdP's timers as given: the polling `interval` is clamped to 1-30 seconds (5
+when missing or not a number) and `expires_in` to 1-1800 seconds (300 when missing
+or not a number), including after a `slow_down` reply.
+
 Bearer tokens, refresh tokens, device codes and the client secret are never
 passed to `curl` or `jq` as command-line arguments, where any local user could
 read them from `/proc/<pid>/cmdline` while the command runs. `cssh` hands them
@@ -348,7 +355,7 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 | `cssh: <path> is not a single-line public key ...`          | The file is not exactly one `<type> <base64> [comment]` line, or it mentions `PRIVATE KEY`. `cssh` uploads the file as is, so it refuses anything else before sending. |
 | `cssh: OIDC auth needs CSSH_OIDC_ISSUER and CSSH_OIDC_CLIENT_ID` | `CSSH_AUTH=oidc`/`--oauth` but the issuer/client aren't set. Set them (see [OIDC authentication](#oidc-authentication-device-flow)). |
 | `cssh: issuer advertises no device_authorization_endpoint`  | The IdP's discovery doc lacks device-grant support, or the client isn't allowed to use it. Enable the device flow for the client. |
-| `cssh: device code expired ...`                             | You didn't approve in the browser in time. Run `cssh --oauth` again.                                   |
+| `cssh: device code expired ...`                             | You didn't approve in the browser in time (at most 30 minutes, whatever the IdP offered). Run `cssh --oauth` again. |
 | OIDC user gets `signing failed (HTTP 403)`                  | The token's groups claim matches no `oidc_groups:` group for the principal requested.                  |
 
 If a cached cert seems wrong, the safest reset is:

@@ -12,6 +12,10 @@
 #    error body must not be able to rewrite the screen. That includes the C1
 #    controls (U+0080-U+009F, the byte pairs C2 80 .. C2 9F in UTF-8): some
 #    terminals act on a bare CSI (C2 9B) or OSC (C2 9D) just like on ESC [ or ESC ].
+#  * Bounded waiting. Every curl call carries --connect-timeout 10 --max-time 30
+#    (the policy probe its own shorter limit), and the device flow clamps the
+#    IdP's `interval` to 1..30 s and `expires_in` to 1..1800 s, so a slow or
+#    hostile server or IdP cannot hang cssh or set its timers.
 #  * Renewal. The renewal bridge runs cssh with CSSH_CERT_OUTPUT set while a
 #    remote session is open. It must never start an interactive OIDC device flow,
 #    or a remote peer that triggers renewals can spam login prompts on the
@@ -342,6 +346,137 @@ test_clean_random_input_property() {
 }
 
 # ---------------------------------------------------------------------------
+# Bounded waiting
+# ---------------------------------------------------------------------------
+
+# assert_curl_calls_bounded <connect-timeout> <max-time> [min-calls]: every curl
+# call in the argv log carries both flags with those values.
+assert_curl_calls_bounded() {
+    local n
+    n=$(awk -v ct="$1" -v mt="$2" '
+        function check() { if (!have_ct || !have_mt) { bad++; print "unbounded call " n ": " args > "/dev/stderr" } }
+        /^=== call$/ { if (inc) check(); inc = 1; n++; have_ct = 0; have_mt = 0; prev = ""; args = ""; next }
+        /^=== jq$/   { if (inc) check(); inc = 0; next }
+        inc {
+            args = args " " $0
+            if (prev == "--connect-timeout" && $0 == ct) have_ct = 1
+            if (prev == "--max-time" && $0 == mt) have_mt = 1
+            prev = $0
+        }
+        END { if (inc) check(); print n + 0; if (bad) exit 1 }
+    ' "$STUB_CURL_ARGV" 2>"$SANDBOX/awk-err") || fail "a curl call lacks --connect-timeout $1 --max-time $2: $(cat "$SANDBOX/awk-err")"
+    [ "$n" -ge "${3:-1}" ] || fail "expected at least ${3:-1} curl call(s), saw $n"
+}
+
+test_kerberos_sign_curl_calls_are_bounded() {
+    setup
+    mint_cert "$SERVER_CERT" 530
+    run_cssh --sign-only --force host
+    assert_ok
+    assert_curl_calls_bounded 10 30 1
+}
+
+# Discovery, device authorization, the token poll and /sign.
+test_device_flow_curl_calls_are_bounded() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 531
+    run_cssh --sign-only --force host
+    assert_ok
+    assert_curl_calls_bounded 10 30 4
+}
+
+# Discovery, the refresh and /sign.
+test_refresh_curl_calls_are_bounded() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 532
+    write_token_cache AT-OLD-111 RT-SECRET-123 -600
+    run_cssh --sign-only --force host
+    assert_ok
+    assert_curl_calls_bounded 10 30 3
+}
+
+# The policy probe keeps a shorter limit of its own.
+test_policy_probe_keeps_its_short_limit() {
+    setup
+    clear_logs
+    fp=$(_cssh_policy_fingerprint "https://cerberus.test" "" kerberos)
+    [ "$fp" = fp ] || fail "policy probe returned '$fp'"
+    assert_curl_calls_bounded 5 5 1
+}
+
+# device_flow_never_approved <interval-json> <expires_in-json>: an IdP that hands
+# out the given timers and never approves. Leaves cssh's result in CSSH_RC, the
+# sleeps in $STUB_SLEEP_LOG and the (fake) seconds that passed in
+# $STUB_CLOCK_OFFSET.
+device_flow_never_approved() {
+    oidc_env
+    mint_cert "$SERVER_CERT" 533
+    printf '{"device_code":"DC-SECRET-321","user_code":"ABCD-EFGH","verification_uri":"https://idp.test/activate","interval":%s,"expires_in":%s}\n' \
+        "$1" "$2" >"$SANDBOX/device.json"
+    STUB_DEVICE_FILE="$SANDBOX/device.json"
+    STUB_PENDING_N=1000000
+    export STUB_DEVICE_FILE STUB_PENDING_N
+    run_cssh --sign-only --force host
+    assert_rc 1
+    assert_stderr_contains "expired before authorization"
+}
+
+max_sleep() { sort -n "$STUB_SLEEP_LOG" | tail -n 1; }
+first_sleep() { head -n 1 "$STUB_SLEEP_LOG"; }
+elapsed() { cat "$STUB_CLOCK_OFFSET"; }
+
+# An absurd interval and lifetime from the IdP are cut to 30 s and 1800 s. (The
+# fake clock runs on top of the real one, so a slow machine ends a little early:
+# the lower bounds leave a minute of slack, still far from any unclamped value.)
+test_device_flow_timers_are_clamped() {
+    setup
+    device_flow_never_approved 999999 99999999
+    [ "$(max_sleep)" -le 30 ] || fail "poll interval not clamped: slept $(max_sleep) s"
+    [ "$(elapsed)" -ge 1740 ] && [ "$(elapsed)" -le 1830 ] \
+        || fail "device code lifetime not clamped to 1800 s: gave up after $(elapsed) s"
+}
+
+# Anything that is not a plain number falls back to 5 s and 300 s.
+test_device_flow_non_numeric_timers_use_defaults() {
+    setup
+    device_flow_never_approved '"soon"' '"later"'
+    [ "$(first_sleep)" = 5 ] || fail "non-numeric interval slept $(first_sleep) s, want 5"
+    [ "$(elapsed)" -ge 240 ] && [ "$(elapsed)" -le 305 ] \
+        || fail "non-numeric expires_in: gave up after $(elapsed) s, want 300"
+}
+
+test_device_flow_negative_interval_uses_default() {
+    setup
+    device_flow_never_approved -3 20
+    [ "$(first_sleep)" = 5 ] || fail "negative interval slept $(first_sleep) s, want 5"
+}
+
+# Zero would poll in a tight loop; one second is the floor. The lifetime has one too.
+test_device_flow_timer_floors() {
+    setup
+    device_flow_never_approved 0 0
+    [ "$(first_sleep)" = 1 ] || fail "zero interval slept $(first_sleep) s, want 1"
+    [ "$(elapsed)" -le 2 ] || fail "zero expires_in: gave up after $(elapsed) s, want about 1"
+}
+
+# slow_down adds 5 s, but never past the ceiling.
+test_device_flow_slow_down_stays_under_the_ceiling() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 534
+    printf '{"device_code":"DC-SECRET-321","user_code":"ABCD-EFGH","verification_uri":"https://idp.test/activate","interval":28,"expires_in":400}\n' \
+        >"$SANDBOX/device.json"
+    STUB_DEVICE_FILE="$SANDBOX/device.json"
+    STUB_TOKEN_ERROR=slow_down
+    export STUB_DEVICE_FILE STUB_TOKEN_ERROR
+    run_cssh --sign-only --force host
+    [ "$CSSH_RC" -ne 0 ] || fail "an IdP that only says slow_down must not yield a certificate"
+    [ "$(max_sleep)" -le 30 ] || fail "slow_down pushed the interval to $(max_sleep) s"
+}
+
+# ---------------------------------------------------------------------------
 # Renewal bridge: never an interactive login
 # ---------------------------------------------------------------------------
 
@@ -422,6 +557,15 @@ run_tests \
     test_signing_raw_body_is_stripped \
     test_device_flow_prompt_is_stripped \
     test_idp_error_description_is_stripped \
+    test_kerberos_sign_curl_calls_are_bounded \
+    test_device_flow_curl_calls_are_bounded \
+    test_refresh_curl_calls_are_bounded \
+    test_policy_probe_keeps_its_short_limit \
+    test_device_flow_timers_are_clamped \
+    test_device_flow_non_numeric_timers_use_defaults \
+    test_device_flow_negative_interval_uses_default \
+    test_device_flow_timer_floors \
+    test_device_flow_slow_down_stays_under_the_ceiling \
     test_clean_removes_utf8_c1_controls \
     test_clean_keeps_other_utf8_text \
     test_signing_error_body_c1_is_stripped \

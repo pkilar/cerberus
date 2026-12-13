@@ -241,6 +241,21 @@ _cssh_pubkey_file_ok() {
     return 0
 }
 
+# _cssh_clamp_int prints a non-negative integer bounded to [min, max]: the value
+# itself when it is all digits, else the default. Leading zeros are dropped (so
+# later arithmetic never reads them as octal) and an absurdly long digit string
+# counts as the maximum rather than overflowing.
+#   $1 = value   $2 = default   $3 = min   $4 = max
+_cssh_clamp_int() {
+    local _v="$1" _def="$2" _min="$3" _max="$4"
+    case "$_v" in ''|*[!0-9]*) _v=$_def ;; esac
+    while [ "${#_v}" -gt 1 ] && [ "${_v#0}" != "$_v" ]; do _v=${_v#0}; done
+    [ "${#_v}" -le 9 ] || _v=$_max
+    [ "$_v" -ge "$_min" ] || _v=$_min
+    [ "$_v" -le "$_max" ] || _v=$_max
+    printf '%s' "$_v"
+}
+
 # _cssh_oidc_store persists an OAuth token-endpoint response to the on-disk cache
 # (mode 0600) and prints the token to send (per CSSH_OIDC_TOKEN) to stdout.
 #   $1 = path to the token-endpoint JSON response
@@ -369,7 +384,7 @@ _cssh_oidc_token() {
     # OIDC discovery — locate the device-authorization and token endpoints.
     _tmp=$(mktemp "${TMPDIR:-/tmp}/cssh-oidc.XXXXXX") || return 1
     _code=$(
-        set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}'
+        set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         curl "$@" "${_issuer%/}/.well-known/openid-configuration"
     )
@@ -404,7 +419,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: OIDC refresh request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+            set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_cfg" | curl "$@" "$_tok_ep"
         )
@@ -430,7 +445,7 @@ _cssh_oidc_token() {
         if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
     ) || { printf 'cssh: device authorization request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
     _code=$(
-        set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+        set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         printf '%s\n' "$_dcfg" | curl "$@" "$_dev_ep"
     )
@@ -448,8 +463,10 @@ _cssh_oidc_token() {
     _vuri_complete=$(jq -r '.verification_uri_complete // empty' "$_tmp" 2>/dev/null | _cssh_clean_line)
     _interval=$(jq -r '.interval // 5' "$_tmp" 2>/dev/null)
     _expires=$(jq -r '.expires_in // 600' "$_tmp" 2>/dev/null)
-    case "$_interval" in ''|*[!0-9]*) _interval=5 ;; esac
-    case "$_expires" in ''|*[!0-9]*) _expires=600 ;; esac
+    # Both numbers are the IdP's to choose: bound them so it cannot make cssh poll
+    # in a tight loop, wait for hours, or overflow the arithmetic below.
+    _interval=$(_cssh_clamp_int "$_interval" 5 1 30)
+    _expires=$(_cssh_clamp_int "$_expires" 300 1 1800)
     if [ -z "$_device_code" ] || [ -z "$_user_code" ] || [ -z "$_vuri" ]; then
         printf 'cssh: incomplete device authorization response\n' >&2
         rm -f "$_tmp"; return 1
@@ -487,7 +504,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: device token request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+            set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_pcfg" | curl "$@" "$_tok_ep"
         )
@@ -500,7 +517,7 @@ _cssh_oidc_token() {
         _err=$(jq -r '.error // empty' "$_tmp" 2>/dev/null)
         case "$_err" in
             authorization_pending) : ;;
-            slow_down) _interval=$((_interval + 5)) ;;
+            slow_down) _interval=$(_cssh_clamp_int $((_interval + 5)) 5 1 30) ;;
             access_denied) printf 'cssh: authorization denied at the identity provider\n' >&2; rm -f "$_tmp"; return 1 ;;
             expired_token) printf 'cssh: device code expired; run cssh --oauth again\n' >&2; rm -f "$_tmp"; return 1 ;;
             *) printf 'cssh: OIDC token error: %s\n' "$(printf '%s' "${_err:-HTTP $_code}" | _cssh_clean_line)" >&2; rm -f "$_tmp"; return 1 ;;
@@ -530,7 +547,7 @@ _cssh_policy_fingerprint() {
     local _resp _code
     _resp=$(mktemp "${TMPDIR:-/tmp}/cssh-policy.XXXXXX" 2>/dev/null) || return 0
     _code=$(
-        set -- --silent --max-time 5 --proto '=https' --proto-redir '=https' -o "$_resp" -w '%{http_code}'
+        set -- --silent --connect-timeout 5 --max-time 5 --proto '=https' --proto-redir '=https' -o "$_resp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         if [ -n "$_hdr" ]; then
             set -- "$@" -K -
@@ -1027,7 +1044,7 @@ EOF
                 }
             fi
             http_code=$(
-                set -- --silent --show-error \
+                set -- --silent --show-error --connect-timeout 10 --max-time 30 \
                     -H 'Content-Type: application/json' \
                     --data-binary "$req_json" \
                     --proto '=https' --proto-redir '=https' \
