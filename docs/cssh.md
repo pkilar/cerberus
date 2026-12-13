@@ -112,7 +112,12 @@ before anything is sent, and `curl` is additionally pinned to https for both the
 request and any redirect (`--proto '=https' --proto-redir '=https'`). There is no
 opt-out; put a TLS-terminating proxy in front of a test server instead. Text
 that comes from the server or the IdP (error messages, the device-flow URL and
-code) is stripped of terminal control characters before it is printed.
+code) is stripped of terminal control characters before it is printed: ESC
+sequences, C0 controls and DEL, and the C1 controls U+0080-U+009F (UTF-8 bytes `C2 80`
+to `C2 9F`, which include the single-character CSI and OSC). A lone byte `80`-`9F`
+is not removed, because ordinary UTF-8 text is made of such bytes; only a terminal
+that is not in UTF-8 mode would act on one. Other UTF-8 text is
+left as it is.
 
 Bearer tokens, refresh tokens, device codes and the client secret are never
 passed to `curl` or `jq` as command-line arguments, where any local user could

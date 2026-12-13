@@ -137,25 +137,56 @@ _cssh_require_https() {
 }
 
 # _cssh_clean filters stdin so text from the server or the IdP can be printed to
-# a terminal: ANSI CSI and OSC escape sequences are removed whole, then every
-# remaining C0 control character (including a bare ESC, BEL and CR) except
-# newline and tab, and DEL. Without it an error body or a verification URL could
+# a terminal: ANSI CSI and OSC escape sequences are removed whole (in their ESC
+# form and in the single-character C1 form below), then every remaining C0
+# control character (including a bare ESC, BEL and CR) except newline and tab,
+# and DEL. The C1 controls (U+0080-U+009F) get the same treatment in their UTF-8
+# form, the byte pairs C2 80 .. C2 9F: some terminals act on C2 9B (CSI) and
+# C2 9D (OSC) as they do on ESC [ and ESC ]. Only that exact pair is matched, so
+# other UTF-8 text (which never has C2 followed by 80-9F except as a C1 control)
+# passes byte for byte. Without it an error body or a verification URL could
 # carry sequences that rewrite the screen, set the title or fake a prompt.
-_cssh_clean() {
-    local _esc _bel
+#
+# Removing bytes can bring two others together, so the order matters: the C0 and
+# DEL bytes (and, in _cssh_clean_line, the newlines) go first, and the bare C1
+# pairs are removed last, repeatedly until none is left, so that C2 <C0> 9B or
+# C2 C2 9B 9B cannot turn into a pair after it was looked for.
+#   $1 = "line" to drop the newlines as well (see _cssh_clean_line)
+_cssh_clean_filter() {
+    local _esc _bel _c1 _lo _hi _csi _osc _st _drop
     _esc=$(printf '\033')
     _bel=$(printf '\007')
+    _c1=$(printf '\302')
+    _lo=$(printf '\200')
+    _hi=$(printf '\237')
+    _csi=$(printf '\302\233')
+    _osc=$(printf '\302\235')
+    _st=$(printf '\302\234')
+    _drop='\000-\010\013-\037\177'
+    [ "${1:-}" != line ] || _drop='\000-\010\012-\037\177'
     LC_ALL=C sed \
         -e "s#${_esc}\\[[0-9;:<=>?]*[ -/]*[@-~]##g" \
         -e "s#${_esc}\\][^${_bel}]*${_bel}##g" \
         -e "s#${_esc}\\][^${_esc}]*${_esc}\\\\##g" \
-        | LC_ALL=C tr -d '\000-\010\013-\037\177'
+        -e "s#${_csi}[0-9;:<=>?]*[ -/]*[@-~]##g" \
+        -e "s#${_osc}[^${_bel}]*${_bel}##g" \
+        -e "s#${_osc}[^${_c1}]*${_st}##g" \
+        | LC_ALL=C tr -d "$_drop" \
+        | LC_ALL=C sed \
+            -e ':a' \
+            -e "s#${_c1}[${_lo}-${_hi}]##g" \
+            -e 'ta'
+}
+
+_cssh_clean() {
+    _cssh_clean_filter
 }
 
 # _cssh_clean_line is _cssh_clean for a value that belongs on one line (a URL, a
-# user code): newlines go too, so it cannot start a fake line of its own.
+# user code): newlines go too, so it cannot start a fake line of its own. They
+# are dropped inside the filter, before the C1 pass, not after it.
 _cssh_clean_line() {
-    _cssh_clean | LC_ALL=C tr -d '\n'
+    _cssh_clean_filter line
 }
 
 # _cssh_curl_cfg prints one line of curl config-file syntax, `OPTION = "VALUE"`,
