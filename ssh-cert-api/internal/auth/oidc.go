@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -44,7 +45,13 @@ type OIDCAuthenticator struct {
 // It returns an error if discovery fails, so main can fail fast at startup —
 // mirroring the LDAP initial-bind probe.
 func NewOIDCAuthenticator(ctx context.Context, cfg config.OAuthConfig) (*OIDCAuthenticator, error) {
-	httpClient := &http.Client{Timeout: cfg.HTTPTimeout}
+	return newOIDCAuthenticator(ctx, cfg, nil)
+}
+
+// newOIDCAuthenticator is NewOIDCAuthenticator with an injectable transport; nil
+// selects http.DefaultTransport. Tests use it to trust an httptest TLS server.
+func newOIDCAuthenticator(ctx context.Context, cfg config.OAuthConfig, transport http.RoundTripper) (*OIDCAuthenticator, error) {
+	httpClient := newOIDCHTTPClient(cfg.HTTPTimeout, transport)
 	// go-oidc reads its HTTP client from the context, so discovery uses this
 	// bounded client rather than http.DefaultClient (no timeout). The JWKS
 	// fetches in jwksKeySet take the client directly.
@@ -62,6 +69,9 @@ func NewOIDCAuthenticator(ctx context.Context, cfg config.OAuthConfig) (*OIDCAut
 	}
 	if discovered.JWKSURI == "" {
 		return nil, fmt.Errorf("oidc discovery for issuer %q returned no jwks_uri", cfg.Issuer)
+	}
+	if err := validateJWKSURI(cfg.Issuer, discovered.JWKSURI); err != nil {
+		return nil, fmt.Errorf("oidc discovery for issuer %q: %w", cfg.Issuer, err)
 	}
 
 	// go-oidc's default RemoteKeySet refetches the JWKS on every token that no
@@ -236,4 +246,52 @@ func stringOrStringsClaim(claims map[string]json.RawMessage, key string) ([]stri
 		return []string{single}, nil
 	}
 	return nil, fmt.Errorf("claim %q is neither a string nor an array of strings", key)
+}
+
+// oidcMaxRedirects bounds how many redirects discovery and JWKS requests follow.
+const oidcMaxRedirects = 5
+
+// newOIDCHTTPClient returns the client for discovery and JWKS fetches. It follows
+// at most oidcMaxRedirects redirects and never lets a request that started on
+// https be redirected to anything else: a network attacker who can answer on
+// http could otherwise feed the verifier a key set of their own.
+func newOIDCHTTPClient(timeout time.Duration, transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > oidcMaxRedirects { // via holds every request made so far, the first included
+				return fmt.Errorf("stopped after %d redirects", oidcMaxRedirects)
+			}
+			if prev := via[len(via)-1]; prev.URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing redirect from https to %q", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+
+// validateJWKSURI requires the discovery document's jwks_uri to be an absolute
+// https URL. A cleartext http jwks_uri is accepted only when the configured
+// issuer is itself http (development and tests), so an https issuer can never
+// have its signing keys fetched over an unauthenticated channel.
+func validateJWKSURI(issuer, jwksURI string) error {
+	u, err := url.Parse(jwksURI)
+	if err != nil {
+		return fmt.Errorf("jwks_uri %q is not a valid URL: %w", jwksURI, err)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("jwks_uri %q must be an absolute URL with a host", jwksURI)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if iss, err := url.Parse(issuer); err == nil && iss.Scheme == "http" {
+			return nil
+		}
+		return fmt.Errorf("jwks_uri %q must use https because issuer %q does", jwksURI, issuer)
+	default:
+		return fmt.Errorf("jwks_uri %q must use https", jwksURI)
+	}
 }
