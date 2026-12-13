@@ -137,25 +137,56 @@ _cssh_require_https() {
 }
 
 # _cssh_clean filters stdin so text from the server or the IdP can be printed to
-# a terminal: ANSI CSI and OSC escape sequences are removed whole, then every
-# remaining C0 control character (including a bare ESC, BEL and CR) except
-# newline and tab, and DEL. Without it an error body or a verification URL could
+# a terminal: ANSI CSI and OSC escape sequences are removed whole (in their ESC
+# form and in the single-character C1 form below), then every remaining C0
+# control character (including a bare ESC, BEL and CR) except newline and tab,
+# and DEL. The C1 controls (U+0080-U+009F) get the same treatment in their UTF-8
+# form, the byte pairs C2 80 .. C2 9F: some terminals act on C2 9B (CSI) and
+# C2 9D (OSC) as they do on ESC [ and ESC ]. Only that exact pair is matched, so
+# other UTF-8 text (which never has C2 followed by 80-9F except as a C1 control)
+# passes byte for byte. Without it an error body or a verification URL could
 # carry sequences that rewrite the screen, set the title or fake a prompt.
-_cssh_clean() {
-    local _esc _bel
+#
+# Removing bytes can bring two others together, so the order matters: the C0 and
+# DEL bytes (and, in _cssh_clean_line, the newlines) go first, and the bare C1
+# pairs are removed last, repeatedly until none is left, so that C2 <C0> 9B or
+# C2 C2 9B 9B cannot turn into a pair after it was looked for.
+#   $1 = "line" to drop the newlines as well (see _cssh_clean_line)
+_cssh_clean_filter() {
+    local _esc _bel _c1 _lo _hi _csi _osc _st _drop
     _esc=$(printf '\033')
     _bel=$(printf '\007')
+    _c1=$(printf '\302')
+    _lo=$(printf '\200')
+    _hi=$(printf '\237')
+    _csi=$(printf '\302\233')
+    _osc=$(printf '\302\235')
+    _st=$(printf '\302\234')
+    _drop='\000-\010\013-\037\177'
+    [ "${1:-}" != line ] || _drop='\000-\010\012-\037\177'
     LC_ALL=C sed \
         -e "s#${_esc}\\[[0-9;:<=>?]*[ -/]*[@-~]##g" \
         -e "s#${_esc}\\][^${_bel}]*${_bel}##g" \
         -e "s#${_esc}\\][^${_esc}]*${_esc}\\\\##g" \
-        | LC_ALL=C tr -d '\000-\010\013-\037\177'
+        -e "s#${_csi}[0-9;:<=>?]*[ -/]*[@-~]##g" \
+        -e "s#${_osc}[^${_bel}]*${_bel}##g" \
+        -e "s#${_osc}[^${_c1}]*${_st}##g" \
+        | LC_ALL=C tr -d "$_drop" \
+        | LC_ALL=C sed \
+            -e ':a' \
+            -e "s#${_c1}[${_lo}-${_hi}]##g" \
+            -e 'ta'
+}
+
+_cssh_clean() {
+    _cssh_clean_filter
 }
 
 # _cssh_clean_line is _cssh_clean for a value that belongs on one line (a URL, a
-# user code): newlines go too, so it cannot start a fake line of its own.
+# user code): newlines go too, so it cannot start a fake line of its own. They
+# are dropped inside the filter, before the C1 pass, not after it.
 _cssh_clean_line() {
-    _cssh_clean | LC_ALL=C tr -d '\n'
+    _cssh_clean_filter line
 }
 
 # _cssh_curl_cfg prints one line of curl config-file syntax, `OPTION = "VALUE"`,
@@ -176,6 +207,53 @@ _cssh_curl_cfg() {
         *[[:cntrl:]]*) return 1 ;;
     esac
     printf '%s = "%s"\n' "$_opt" "$(printf '%s' "$_val" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
+# _cssh_pubkey_file_ok succeeds only for a file that is safe to upload as the
+# public key to sign: a regular, readable file whose whole content is one
+# `<type> <base64> [comment]` line (one optional trailing newline), with no
+# control character and no "PRIVATE KEY" anywhere in it. cssh uploads this file
+# verbatim, so `--pubkey ~/.ssh/id_ecdsa` (the private half) or a .pub file that
+# was overwritten with one must be stopped here, before anything is sent.
+#   $1 = path
+_cssh_pubkey_file_ok() {
+    local _f="$1" _size _plain _line _type _rest _blob _comment
+    [ -f "$_f" ] && [ -r "$_f" ] || return 1
+    _size=$(LC_ALL=C wc -c < "$_f" | tr -d ' ')
+    case "$_size" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_size" -gt 0 ] && [ "$_size" -le 16384 ] || return 1
+    # A NUL would hide the rest of the file from the line checks below.
+    _plain=$(LC_ALL=C tr -d '\000' < "$_f" | wc -c | tr -d ' ')
+    [ "$_plain" = "$_size" ] || return 1
+    if LC_ALL=C grep -aqF 'PRIVATE KEY' "$_f"; then return 1; fi
+    [ "$(LC_ALL=C awk 'END{print NR}' "$_f")" = 1 ] || return 1
+    _line=$(LC_ALL=C awk 'NR==1{print; exit}' "$_f")
+    case "$_line" in *' '*) ;; *) return 1 ;; esac
+    _type=${_line%% *}
+    _rest=${_line#* }
+    _blob=${_rest%% *}
+    _comment=
+    case "$_rest" in *' '*) _comment=${_rest#* } ;; esac
+    [ -n "$_type" ] && [ -n "$_blob" ] || return 1
+    case "$_type" in *[!A-Za-z0-9@._-]*) return 1 ;; esac
+    case "$_blob" in *[!A-Za-z0-9+/=]*) return 1 ;; esac
+    case "$_comment" in *[[:cntrl:]]*) return 1 ;; esac
+    return 0
+}
+
+# _cssh_clamp_int prints a non-negative integer bounded to [min, max]: the value
+# itself when it is all digits, else the default. Leading zeros are dropped (so
+# later arithmetic never reads them as octal) and an absurdly long digit string
+# counts as the maximum rather than overflowing.
+#   $1 = value   $2 = default   $3 = min   $4 = max
+_cssh_clamp_int() {
+    local _v="$1" _def="$2" _min="$3" _max="$4"
+    case "$_v" in ''|*[!0-9]*) _v=$_def ;; esac
+    while [ "${#_v}" -gt 1 ] && [ "${_v#0}" != "$_v" ]; do _v=${_v#0}; done
+    [ "${#_v}" -le 9 ] || _v=$_max
+    [ "$_v" -ge "$_min" ] || _v=$_min
+    [ "$_v" -le "$_max" ] || _v=$_max
+    printf '%s' "$_v"
 }
 
 # _cssh_oidc_store persists an OAuth token-endpoint response to the on-disk cache
@@ -306,7 +384,7 @@ _cssh_oidc_token() {
     # OIDC discovery — locate the device-authorization and token endpoints.
     _tmp=$(mktemp "${TMPDIR:-/tmp}/cssh-oidc.XXXXXX") || return 1
     _code=$(
-        set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}'
+        set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         curl "$@" "${_issuer%/}/.well-known/openid-configuration"
     )
@@ -341,7 +419,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: OIDC refresh request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+            set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_cfg" | curl "$@" "$_tok_ep"
         )
@@ -367,7 +445,7 @@ _cssh_oidc_token() {
         if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
     ) || { printf 'cssh: device authorization request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
     _code=$(
-        set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+        set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         printf '%s\n' "$_dcfg" | curl "$@" "$_dev_ep"
     )
@@ -385,8 +463,10 @@ _cssh_oidc_token() {
     _vuri_complete=$(jq -r '.verification_uri_complete // empty' "$_tmp" 2>/dev/null | _cssh_clean_line)
     _interval=$(jq -r '.interval // 5' "$_tmp" 2>/dev/null)
     _expires=$(jq -r '.expires_in // 600' "$_tmp" 2>/dev/null)
-    case "$_interval" in ''|*[!0-9]*) _interval=5 ;; esac
-    case "$_expires" in ''|*[!0-9]*) _expires=600 ;; esac
+    # Both numbers are the IdP's to choose: bound them so it cannot make cssh poll
+    # in a tight loop, wait for hours, or overflow the arithmetic below.
+    _interval=$(_cssh_clamp_int "$_interval" 5 1 30)
+    _expires=$(_cssh_clamp_int "$_expires" 300 1 1800)
     if [ -z "$_device_code" ] || [ -z "$_user_code" ] || [ -z "$_vuri" ]; then
         printf 'cssh: incomplete device authorization response\n' >&2
         rm -f "$_tmp"; return 1
@@ -424,7 +504,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: device token request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+            set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_pcfg" | curl "$@" "$_tok_ep"
         )
@@ -437,7 +517,7 @@ _cssh_oidc_token() {
         _err=$(jq -r '.error // empty' "$_tmp" 2>/dev/null)
         case "$_err" in
             authorization_pending) : ;;
-            slow_down) _interval=$((_interval + 5)) ;;
+            slow_down) _interval=$(_cssh_clamp_int $((_interval + 5)) 5 1 30) ;;
             access_denied) printf 'cssh: authorization denied at the identity provider\n' >&2; rm -f "$_tmp"; return 1 ;;
             expired_token) printf 'cssh: device code expired; run cssh --oauth again\n' >&2; rm -f "$_tmp"; return 1 ;;
             *) printf 'cssh: OIDC token error: %s\n' "$(printf '%s' "${_err:-HTTP $_code}" | _cssh_clean_line)" >&2; rm -f "$_tmp"; return 1 ;;
@@ -467,7 +547,7 @@ _cssh_policy_fingerprint() {
     local _resp _code
     _resp=$(mktemp "${TMPDIR:-/tmp}/cssh-policy.XXXXXX" 2>/dev/null) || return 0
     _code=$(
-        set -- --silent --max-time 5 --proto '=https' --proto-redir '=https' -o "$_resp" -w '%{http_code}'
+        set -- --silent --connect-timeout 5 --max-time 5 --proto '=https' --proto-redir '=https' -o "$_resp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         if [ -n "$_hdr" ]; then
             set -- "$@" -K -
@@ -700,6 +780,17 @@ EOF
         unset -f _cssh_check_krb
         return 2
     fi
+    # The key file is uploaded to the server as is, so the path has to name the
+    # public half. Without a .pub suffix `${pubkey%.pub}` below would also make the
+    # private key and the upload one and the same file.
+    case "$pubkey" in
+        ?*.pub) ;;
+        *)
+            printf 'cssh: the public key path must end in .pub; pass the .pub file, not the private key: %s\n' "$pubkey" >&2
+            unset -f _cssh_check_krb
+            return 2
+            ;;
+    esac
     local privkey="${pubkey%.pub}"
 
     # Auto-generate an ECDSA P-384 keypair when NEITHER half exists, so a first-time
@@ -883,6 +974,13 @@ EOF
             unset -f _cssh_check_krb
             return 1
         fi
+        # Whatever is read from $pubkey goes to the server: make sure it is a
+        # public key and nothing else (a private key under a .pub name, extra lines).
+        if ! _cssh_pubkey_file_ok "$pubkey"; then
+            printf 'cssh: %s is not a single-line public key (<type> <base64> [comment]); refusing to send it\n' "$pubkey" >&2
+            unset -f _cssh_check_krb
+            return 2
+        fi
         # Build the request body first so an empty principal set fails fast,
         # before any (possibly interactive) authentication.
         local req_json
@@ -946,7 +1044,7 @@ EOF
                 }
             fi
             http_code=$(
-                set -- --silent --show-error \
+                set -- --silent --show-error --connect-timeout 10 --max-time 30 \
                     -H 'Content-Type: application/json' \
                     --data-binary "$req_json" \
                     --proto '=https' --proto-redir '=https' \

@@ -754,6 +754,52 @@ func TestAuthorize_StripRealmUnlistedRealmKeepsFullForm(t *testing.T) {
 	}
 }
 
+// TestAuthorize_StripRealmKeepsAtInUsername verifies that a username which
+// itself contains '@' is not reduced to its text before the last '@' when the
+// realm is stripped: bob@PARTNER.COM@DEV.EXAMPLE.COM must not collapse onto a
+// member entry written for the PARTNER.COM realm, and must match only its
+// fully-qualified member entry. A plain name in the same stripped realm still
+// matches its bare member.
+func TestAuthorize_StripRealmKeepsAtInUsername(t *testing.T) {
+	t.Parallel()
+	const crafted = "bob@PARTNER.COM@DEV.EXAMPLE.COM"
+
+	partner := stripRealmConfig([]string{"bob@PARTNER.COM", "alice"}, []string{"DEV.EXAMPLE.COM"})
+	a, err := NewCasbinAuthorizer(partner, nil)
+	if err != nil {
+		t.Fatalf("NewCasbinAuthorizer: %v", err)
+	}
+	result, err := a.Authorize(t.Context(), crafted, []string{"root"})
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if result.Allowed {
+		t.Errorf("%q matched group %q, granted %v: want denied, the realm of a name that still contains '@' must not be stripped",
+			crafted, result.GroupName, result.GrantedPrincipals)
+	}
+
+	result, err = a.Authorize(t.Context(), "alice@DEV.EXAMPLE.COM", []string{"root"})
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if !result.Allowed || result.GroupName != "engineers" {
+		t.Errorf("alice@DEV.EXAMPLE.COM: allowed=%v group=%q, want allowed in engineers", result.Allowed, result.GroupName)
+	}
+
+	full := stripRealmConfig([]string{crafted}, []string{"DEV.EXAMPLE.COM"})
+	a2, err := NewCasbinAuthorizer(full, nil)
+	if err != nil {
+		t.Fatalf("NewCasbinAuthorizer: %v", err)
+	}
+	result, err = a2.Authorize(t.Context(), crafted, []string{"root"})
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if !result.Allowed || result.GroupName != "engineers" {
+		t.Errorf("%q: allowed=%v group=%q, want allowed through its fully-qualified member entry", crafted, result.Allowed, result.GroupName)
+	}
+}
+
 // TestAuthorize_StripRealmDisabledExactMatch verifies that with no strip_realms
 // configured, a bare member does not match a full user@REALM principal —
 // behavior is byte-for-byte the pre-feature exact match.
@@ -982,6 +1028,50 @@ func TestAuthorizeSelf_RootAllowedByDefault(t *testing.T) {
 	}
 	if !res.Allowed {
 		t.Fatal("expected 'root' to be self-issuable by default (no hardcoded floor)")
+	}
+}
+
+// TestAuthorizeSelf_DenylistIsCaseInsensitive verifies self_principal.deny folds
+// case on both sides: with "root" denied, Root@FOO.COM must not obtain the
+// principal "Root" (which an account lookup on a case-insensitive directory or
+// filesystem would treat as root), and a denied entry written in mixed case
+// blocks the lower-case spelling too.
+func TestAuthorizeSelf_DenylistIsCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, deny, principal string
+	}{
+		{"upper-case caller", "root", "Root@FOO.COM"},
+		{"all-caps caller", "root", "ROOT@FOO.COM"},
+		{"mixed-case entry", "Deploy", "deploy@FOO.COM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, err := NewCasbinAuthorizer(selfCfg(true, []string{"FOO.COM"}, []string{tc.deny}), nil)
+			if err != nil {
+				t.Fatalf("NewCasbinAuthorizer: %v", err)
+			}
+			res, err := a.AuthorizeSelf(t.Context(), tc.principal)
+			if err != nil {
+				t.Fatalf("AuthorizeSelf: %v", err)
+			}
+			if res.Allowed {
+				t.Errorf("%q was allowed with deny=[%q], granted %v: want refused", tc.principal, tc.deny, res.GrantedPrincipals)
+			}
+		})
+	}
+
+	// A name that is not on the list is still issued with its exact spelling.
+	a, err := NewCasbinAuthorizer(selfCfg(true, []string{"FOO.COM"}, []string{"root"}), nil)
+	if err != nil {
+		t.Fatalf("NewCasbinAuthorizer: %v", err)
+	}
+	res, err := a.AuthorizeSelf(t.Context(), "Alice@FOO.COM")
+	if err != nil {
+		t.Fatalf("AuthorizeSelf: %v", err)
+	}
+	if !res.Allowed || len(res.GrantedPrincipals) != 1 || res.GrantedPrincipals[0] != "Alice" {
+		t.Errorf("Alice@FOO.COM: allowed=%v granted=%v, want allowed with [Alice]", res.Allowed, res.GrantedPrincipals)
 	}
 }
 

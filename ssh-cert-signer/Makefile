@@ -37,6 +37,13 @@ HOST_ARCH := $(shell uname -m | sed 's/^x86_64$$/amd64/; s/^aarch64$$/arm64/')
 # the top-level VERSION file.
 VERSION := $(shell cat $(CURDIR)/../VERSION)
 
+# Environment for the release builds: a static, CGO-free binary (the packaged
+# builds do the same; the enclave has no libc to link against) with the builder's
+# paths and VCS state kept out of it (-trimpath, -buildvcs=false), so two builds of
+# the same commit from different checkouts do not differ by those inputs.
+BUILDENV = CGO_ENABLED=0
+BUILDFLAGS = -trimpath -buildvcs=false
+
 # Build flags for stripped release binary
 LDFLAGS_STRIP = -ldflags="-s -w -X github.com/pkilar/cerberus/version.Version=$(VERSION)"
 
@@ -59,11 +66,11 @@ build-all: build-amd64 build-arm64
 
 build-amd64:
 	@echo "Building Go binary for enclave environment (GOOS=linux, GOARCH=amd64)..."
-	GOOS=linux GOARCH=amd64 $(GOBUILD) $(LDFLAGS_STRIP) -v -o $(BINARY_NAME).amd64 ./cmd/ssh-cert-signer
+	GOOS=linux GOARCH=amd64 $(BUILDENV) $(GOBUILD) $(BUILDFLAGS) $(LDFLAGS_STRIP) -v -o $(BINARY_NAME).amd64 ./cmd/ssh-cert-signer
 
 build-arm64:
 	@echo "Building Go binary for enclave environment (GOOS=linux, GOARCH=arm64)..."
-	GOOS=linux GOARCH=arm64 $(GOBUILD) $(LDFLAGS_STRIP) -v -o $(BINARY_NAME).arm64 ./cmd/ssh-cert-signer
+	GOOS=linux GOARCH=arm64 $(BUILDENV) $(GOBUILD) $(BUILDFLAGS) $(LDFLAGS_STRIP) -v -o $(BINARY_NAME).arm64 ./cmd/ssh-cert-signer
 
 # Package the compiled binary into a deployable Enclave Image File (.eif) for
 # THIS host's architecture. Docker builds a root filesystem holding the binary,

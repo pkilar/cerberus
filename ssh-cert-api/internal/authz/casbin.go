@@ -434,11 +434,14 @@ func (ca *CasbinAuthorizer) AuthorizeAll(ctx context.Context, userPrincipal stri
 // selfDenySet builds the self-issuance denylist from config. There is no
 // hardcoded floor: self_principal is how Cerberus replaces static root SSH
 // keys, so a caller's own uid — including "root" — is self-issuable unless an
-// operator explicitly lists it in self_principal.deny.
+// operator explicitly lists it in self_principal.deny. Entries are stored
+// lower-cased and the caller's uid is lower-cased to look it up, so Root@REALM
+// cannot slip past a denied "root" on a directory that ignores case; the issued
+// principal keeps the caller's exact spelling.
 func selfDenySet(deny []string) map[string]struct{} {
 	m := make(map[string]struct{}, len(deny))
 	for _, d := range deny {
-		m[d] = struct{}{}
+		m[strings.ToLower(d)] = struct{}{}
 	}
 	return m
 }
@@ -467,7 +470,7 @@ func (ca *CasbinAuthorizer) selfEligibleUID(userPrincipal string) (uid string, o
 	if _, ok := ca.selfRealms[realm]; !ok {
 		return "", false
 	}
-	if _, denied := ca.selfDeny[uid]; denied {
+	if _, denied := ca.selfDeny[strings.ToLower(uid)]; denied {
 		return "", false
 	}
 	return uid, true
@@ -513,9 +516,13 @@ func realmSet(realms []string) map[string]struct{} {
 // enumerate members by bare short name. Principals in unlisted realms — and
 // principals with no realm — are returned unchanged, so cross-realm identities
 // never collapse onto the same key. The realm is taken as everything after the
-// final '@' (Kerberos short names may themselves be multi-component but do not
-// contain '@'); only this static lookup is affected — the LDAP resolver still
-// receives the full user@REALM string for realm routing.
+// final '@', and it is stripped only when what remains contains no '@' of its
+// own: a username that itself holds an '@' (an OIDC e-mail claim, or a crafted
+// Kerberos name such as bob@PARTNER.COM in realm DEV.EXAMPLE.COM) would
+// otherwise be reduced to text that can equal a member entry written for
+// another realm. Such an identity is looked up by its full form
+// (name@domain@REALM). Only this static lookup is affected — the LDAP resolver
+// still receives the full user@REALM string for realm routing.
 func (ca *CasbinAuthorizer) staticMemberKey(userPrincipal string) string {
 	if len(ca.stripRealms) == 0 {
 		return userPrincipal
@@ -525,7 +532,7 @@ func (ca *CasbinAuthorizer) staticMemberKey(userPrincipal string) string {
 		return userPrincipal
 	}
 	realm := userPrincipal[at+1:]
-	if _, strip := ca.stripRealms[realm]; strip {
+	if _, strip := ca.stripRealms[realm]; strip && !strings.Contains(userPrincipal[:at], "@") {
 		return userPrincipal[:at]
 	}
 	return userPrincipal

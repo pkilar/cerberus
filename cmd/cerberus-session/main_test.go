@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -238,6 +241,13 @@ func renewWithChange(t *testing.T, mutate func(*ssh.Certificate)) response {
 	t.Helper()
 	_, private, _ := ed25519.GenerateKey(rand.Reader)
 	signer, _ := ssh.NewSignerFromKey(private)
+	return renewWith(t, signer, mutate, nil)
+}
+
+// renewWith is renewWithChange for a chosen original key. after, if set, runs on
+// the renewed certificate once it is signed, to damage the signed form.
+func renewWith(t *testing.T, signer ssh.Signer, mutate, after func(*ssh.Certificate)) response {
+	t.Helper()
 	_, caPrivate, _ := ed25519.GenerateKey(rand.Reader)
 	ca, _ := ssh.NewSignerFromKey(caPrivate)
 	original := &ssh.Certificate{
@@ -263,6 +273,9 @@ func renewWithChange(t *testing.T, mutate func(*ssh.Certificate)) response {
 	mutate(&fresh)
 	if err := fresh.SignCert(rand.Reader, ca); err != nil {
 		t.Fatal(err)
+	}
+	if after != nil {
+		after(&fresh)
 	}
 
 	dir := t.TempDir()
@@ -307,6 +320,151 @@ func TestRenewalRefusesChangedPolicy(t *testing.T) {
 			}
 			if got := logs.String(); !strings.Contains(got, "session.renew.policy_changed") || !strings.Contains(got, "field="+tc.wantField) {
 				t.Fatalf("log does not name the differing field %q: %s", tc.wantField, got)
+			}
+		})
+	}
+}
+
+func rsaSigner(t *testing.T) ssh.Signer {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer
+}
+
+// algorithmlessSigner hides everything but ssh.Signer, as a signer without
+// signature-algorithm selection would.
+type algorithmlessSigner struct{ ssh.Signer }
+
+func TestRenewalProofForRSAKeyIsSHA512(t *testing.T) {
+	signer := rsaSigner(t)
+	for _, tc := range []struct {
+		name   string
+		signer ssh.Signer
+	}{
+		{"plain key", signer},
+		{"certificate-backed", func() ssh.Signer {
+			ca, _ := ssh.NewSignerFromKey(mustEd25519(t))
+			cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.UserCert, ValidPrincipals: []string{"u"}, ValidBefore: ssh.CertTimeInfinity}
+			if err := cert.SignCert(rand.Reader, ca); err != nil {
+				t.Fatal(err)
+			}
+			s, err := ssh.NewCertSigner(cert, signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			challenge := append([]byte(challengePrefix), bytes.Repeat([]byte{5}, 32)...)
+			sig, err := proofSignature(tc.signer, challenge)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sig.Format != ssh.KeyAlgoRSASHA512 {
+				t.Fatalf("signature format = %q, want %q", sig.Format, ssh.KeyAlgoRSASHA512)
+			}
+			if err := signer.PublicKey().Verify(challenge, sig); err != nil {
+				t.Fatalf("proof does not verify: %v", err)
+			}
+		})
+	}
+}
+
+func TestRenewalProofSignatureFormatThroughRenew(t *testing.T) {
+	out := renewWith(t, rsaSigner(t), func(*ssh.Certificate) {}, nil)
+	if out.Error != "" || out.Signature == nil {
+		t.Fatalf("RSA renewal refused: %+v", out)
+	}
+	if out.Signature.Format != ssh.KeyAlgoRSASHA512 {
+		t.Fatalf("proof signature format = %q, want %q", out.Signature.Format, ssh.KeyAlgoRSASHA512)
+	}
+}
+
+func TestRenewalProofRefusesRSASignerWithoutAlgorithmSupport(t *testing.T) {
+	out := renewWith(t, algorithmlessSigner{rsaSigner(t)}, func(*ssh.Certificate) {}, nil)
+	if out.Error != "original key could not sign renewal proof" {
+		t.Fatalf("error = %q, want the proof refusal", out.Error)
+	}
+	if out.Signature != nil || out.Certificate != "" {
+		t.Fatalf("refused renewal still returned data: %+v", out)
+	}
+}
+
+func TestRenewalProofForECDSAKeyIsUnchanged(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A signer without algorithm selection is fine for a key that has no choice to make.
+	challenge := append([]byte(challengePrefix), bytes.Repeat([]byte{6}, 32)...)
+	sig, err := proofSignature(algorithmlessSigner{signer}, challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig.Format != ssh.KeyAlgoECDSA384 {
+		t.Fatalf("signature format = %q, want %q", sig.Format, ssh.KeyAlgoECDSA384)
+	}
+	if err := signer.PublicKey().Verify(challenge, sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustEd25519(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, k, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// TestRenewalRefusesInvalidCertificate: the renewed certificate is vouched for by
+// its CA signature and its validity window, not only by matching the original.
+func TestRenewalRefusesInvalidCertificate(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ssh.Certificate)
+		after  func(*ssh.Certificate)
+		reason string
+	}{
+		{"corrupted signature", nil, func(c *ssh.Certificate) { c.Signature.Blob[0] ^= 0xff }, "does not verify"},
+		{"expired", func(c *ssh.Certificate) {
+			c.ValidAfter, c.ValidBefore = uint64(now.Add(-2*time.Hour).Unix()), uint64(now.Add(-time.Hour).Unix())
+		}, nil, "expired"},
+		{"not yet valid", func(c *ssh.Certificate) {
+			c.ValidAfter, c.ValidBefore = uint64(now.Add(time.Hour).Unix()), uint64(now.Add(2*time.Hour).Unix())
+		}, nil, "not yet valid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			_, private, _ := ed25519.GenerateKey(rand.Reader)
+			signer, _ := ssh.NewSignerFromKey(private)
+			mutate := tc.mutate
+			if mutate == nil {
+				mutate = func(*ssh.Certificate) {}
+			}
+			out := renewWith(t, signer, mutate, tc.after)
+			if out.Error != "renewed certificate changed identity or policy" {
+				t.Fatalf("error = %q, want the generic refusal", out.Error)
+			}
+			if out.Certificate != "" || out.Signature != nil {
+				t.Fatal("refused renewal still returned a certificate or signature")
+			}
+			if got := logs.String(); !strings.Contains(got, "session.renew.invalid_cert") || !strings.Contains(got, tc.reason) {
+				t.Fatalf("log does not carry session.renew.invalid_cert and %q: %s", tc.reason, got)
 			}
 		})
 	}

@@ -27,6 +27,13 @@ updates:
       aws-sdk:
         patterns: ["github.com/aws/*"]
 
+  # The enclave image's base (FROM amazonlinux:2023@sha256:...) is pinned by digest;
+  # this proposes new digests as PRs. Merging one changes PCR0.
+  - package-ecosystem: docker
+    directory: /ssh-cert-signer
+    schedule:
+      interval: weekly
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

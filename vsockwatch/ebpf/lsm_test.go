@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -566,4 +567,227 @@ func TestReadEnforceOverride_RejectsGroupOrWorldWritable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// pinGuard builds an LSMGuard whose slice has cgroup id pinned (as seeded at
+// startup) while a fresh resolution currently reports the id/level/err that
+// the returned *sliceState holds.
+type sliceState struct {
+	mu    sync.Mutex
+	id    uint64
+	level uint32
+	err   error
+}
+
+func (s *sliceState) set(id uint64, level uint32, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.id, s.level, s.err = id, level, err
+}
+
+func (s *sliceState) cgroupID() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.id, s.err
+}
+
+func (s *sliceState) resolve() (uint64, uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.id, s.level, s.err
+}
+
+func pinGuard(pinned uint64, st *sliceState) (*LSMGuard, *recordShipper, *publishRecorder) {
+	shipper := &recordShipper{}
+	rec := &publishRecorder{}
+	g := &LSMGuard{
+		Shipper:       shipper,
+		PublishMode:   rec.publish,
+		sliceCgroupID: st.cgroupID,
+		resolveSlice:  st.resolve,
+	}
+	g.pinnedCgroup.Store(pinned)
+	return g, shipper, rec
+}
+
+func newPinWatch() *pinWatch { return &pinWatch{activeSlot: seedInitialPolicySlot} }
+
+// TestRefreshPin_RecreatedSliceRepublishesOnce: the slice was removed and
+// recreated, so its cgroup id changed. The poll loop republishes the new id and
+// level through the inactive slot, updates the pin, ships one alert, and leaves
+// the enforce/monitor mode alone.
+func TestRefreshPin_RecreatedSliceRepublishesOnce(t *testing.T) {
+	st := &sliceState{id: 200, level: 3}
+	g, shipper, rec := pinGuard(100, st)
+	fw := &fakePolicyWriter{}
+	w := newPinWatch()
+
+	g.refreshPin(t.Context(), fw, w)
+
+	if want := []string{"policy", "active"}; !slices.Equal(fw.calls, want) {
+		t.Fatalf("map writes = %v, want %v (inactive slot written, then flipped)", fw.calls, want)
+	}
+	if fw.lastPolicySlot != 0 || fw.lastActiveSlot != 0 {
+		t.Errorf("wrote slot %d and flipped to %d, want the inactive slot 0 (slot 1 is live after seeding)",
+			fw.lastPolicySlot, fw.lastActiveSlot)
+	}
+	if fw.lastCgroupID != 200 || fw.lastLevel != 3 || !fw.lastPopulated {
+		t.Errorf("published id=%d level=%d populated=%v, want 200/3/true", fw.lastCgroupID, fw.lastLevel, fw.lastPopulated)
+	}
+	if got := g.pinnedCgroup.Load(); got != 200 {
+		t.Errorf("pinnedCgroup = %d, want 200", got)
+	}
+	alerts := shipper.snapshot()
+	if len(alerts) != 1 || alerts[0].Kind != vsockwatch.KindLSMPinRefreshed {
+		t.Fatalf("alerts = %+v, want exactly one %s", alerts, vsockwatch.KindLSMPinRefreshed)
+	}
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Errorf("PublishMode called with %v, want no mode change", got)
+	}
+	if slices.Contains(fw.calls, "mode") {
+		t.Error("lsm_mode was written; a pin refresh must not change the enforce/monitor mode")
+	}
+
+	// A second recreation uses the other slot: slots alternate.
+	st.set(300, 3, nil)
+	g.refreshPin(t.Context(), fw, w)
+	if fw.lastPolicySlot != 1 || fw.lastActiveSlot != 1 {
+		t.Errorf("second refresh wrote slot %d and flipped to %d, want 1", fw.lastPolicySlot, fw.lastActiveSlot)
+	}
+	if got := len(shipper.snapshot()); got != 2 {
+		t.Errorf("alerts after second recreation = %d, want 2", got)
+	}
+}
+
+// TestRefreshPin_UnchangedIDDoesNotPublish: the common tick.
+func TestRefreshPin_UnchangedIDDoesNotPublish(t *testing.T) {
+	st := &sliceState{id: 100, level: 3}
+	g, shipper, _ := pinGuard(100, st)
+	fw := &fakePolicyWriter{}
+	w := newPinWatch()
+
+	for range 5 {
+		g.refreshPin(t.Context(), fw, w)
+	}
+	if len(fw.calls) != 0 {
+		t.Errorf("map writes = %v, want none for an unchanged id", fw.calls)
+	}
+	if got := len(shipper.snapshot()); got != 0 {
+		t.Errorf("alerts = %d, want 0", got)
+	}
+}
+
+// TestRefreshPin_MissingSliceKeepsPin: with the slice directory gone the old pin
+// stays (everything is denied: fail closed), nothing is published, and the
+// Warn goes out once per transition rather than once per tick.
+func TestRefreshPin_MissingSliceKeepsPin(t *testing.T) {
+	h := &countingSlogHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(h))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	st := &sliceState{err: os.ErrNotExist}
+	g, shipper, _ := pinGuard(100, st)
+	fw := &fakePolicyWriter{}
+	w := newPinWatch()
+
+	for range 4 {
+		g.refreshPin(t.Context(), fw, w)
+	}
+	if len(fw.calls) != 0 {
+		t.Errorf("map writes = %v, want none while the slice is missing", fw.calls)
+	}
+	if got := g.pinnedCgroup.Load(); got != 100 {
+		t.Errorf("pinnedCgroup = %d, want the old pin 100 kept", got)
+	}
+	if got := len(shipper.snapshot()); got != 0 {
+		t.Errorf("alerts = %d, want 0 while the slice is missing", got)
+	}
+	if got := h.count("vsockwatch.lsm.pin.unresolvable"); got != 1 {
+		t.Errorf("vsockwatch.lsm.pin.unresolvable logged %d times over 4 ticks, want 1 (once per transition)", got)
+	}
+
+	// The slice reappears with a new id: one republish.
+	st.set(250, 3, nil)
+	g.refreshPin(t.Context(), fw, w)
+	if got := g.pinnedCgroup.Load(); got != 250 || len(fw.calls) != 2 {
+		t.Errorf("after the slice reappeared: pin = %d, writes = %v, want 250 and [policy active]", got, fw.calls)
+	}
+
+	// A fresh outage logs again.
+	st.set(0, 0, os.ErrNotExist)
+	g.refreshPin(t.Context(), fw, w)
+	if got := h.count("vsockwatch.lsm.pin.unresolvable"); got != 2 {
+		t.Errorf("vsockwatch.lsm.pin.unresolvable logged %d times after a second outage, want 2", got)
+	}
+}
+
+// TestRefreshPin_ResolveFailureKeepsPin: the cheap id check saw a new id but the
+// full re-resolution failed (the slice vanished in between): keep the old pin and
+// publish nothing.
+func TestRefreshPin_ResolveFailureKeepsPin(t *testing.T) {
+	st := &sliceState{id: 200, level: 3}
+	g, shipper, _ := pinGuard(100, st)
+	g.resolveSlice = func() (uint64, uint32, error) { return 0, 0, errors.New("slice vanished") }
+	fw := &fakePolicyWriter{}
+
+	g.refreshPin(t.Context(), fw, newPinWatch())
+
+	if len(fw.calls) != 0 || g.pinnedCgroup.Load() != 100 || len(shipper.snapshot()) != 0 {
+		t.Errorf("writes=%v pin=%d alerts=%d, want nothing published and the old pin kept",
+			fw.calls, g.pinnedCgroup.Load(), len(shipper.snapshot()))
+	}
+}
+
+// TestPollLoop_RefreshesPinWithoutTouchingMode runs the real loop: a slice
+// recreation is picked up on a tick even with no enforce-toggle file.
+func TestPollLoop_RefreshesPinWithoutTouchingMode(t *testing.T) {
+	st := &sliceState{id: 100, level: 3}
+	g, shipper, rec := pinGuard(100, st)
+	fw := &fakePolicyWriter{}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { g.pollLoop(ctx, fw, time.Millisecond); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	st.set(200, 3, nil)
+	waitFor(t, func() bool { return len(shipper.snapshot()) == 1 && g.pinnedCgroup.Load() == 200 })
+	time.Sleep(20 * time.Millisecond) // more ticks: still exactly one republish
+	cancel()
+	<-done
+	if got := len(shipper.snapshot()); got != 1 {
+		t.Errorf("alerts = %d, want 1", got)
+	}
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Errorf("PublishMode called with %v, want none", got)
+	}
+}
+
+// countingSlogHandler records the message of every slog record.
+type countingSlogHandler struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (h *countingSlogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countingSlogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.msgs = append(h.msgs, r.Message)
+	return nil
+}
+func (h *countingSlogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *countingSlogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *countingSlogHandler) count(msg string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, m := range h.msgs {
+		if m == msg {
+			n++
+		}
+	}
+	return n
 }

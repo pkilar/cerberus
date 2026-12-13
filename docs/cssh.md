@@ -44,7 +44,7 @@ export CERBERUS_CACERT=/etc/pki/ca-trust/source/anchors/cerberus-ca.pem
 | --------------------- | ----------------------- | --------------------------------------------------------------- |
 | `CERBERUS_URL`        | *(required)*            | Base URL of the signing API; must be `https://`. `/sign` is appended. |
 | `CERBERUS_CACERT`     | system trust            | CA bundle to trust for the API's TLS cert.                      |
-| `CSSH_PUBKEY`         | `~/.ssh/id_ecdsa.pub`   | Public key to sign. The matching private key must exist.        |
+| `CSSH_PUBKEY`         | `~/.ssh/id_ecdsa.pub`   | Public key to sign; the path must end in `.pub`. The matching private key must exist. |
 | `CSSH_REFRESH_BEFORE` | `300`                   | Re-sign if cert expires within this many seconds.               |
 | `CSSH_PRINCIPALS`     | *(unset)*               | Comma-separated principals to request. If unset, `cssh` requests the destination's login user, resolved via `ssh -G` (falling back to your local login name). |
 | `CSSH_AUTOGEN`        | `1` (on)                | Auto-generate a passphraseless ECDSA P-384 keypair when the key is missing. Set `0`/`false`/`no`/`off` to disable and error instead. |
@@ -112,7 +112,19 @@ before anything is sent, and `curl` is additionally pinned to https for both the
 request and any redirect (`--proto '=https' --proto-redir '=https'`). There is no
 opt-out; put a TLS-terminating proxy in front of a test server instead. Text
 that comes from the server or the IdP (error messages, the device-flow URL and
-code) is stripped of terminal control characters before it is printed.
+code) is stripped of terminal control characters before it is printed: ESC
+sequences, C0 controls and DEL, and the C1 controls U+0080-U+009F (UTF-8 bytes `C2 80`
+to `C2 9F`, which include the single-character CSI and OSC). A lone byte `80`-`9F`
+is not removed, because ordinary UTF-8 text is made of such bytes; only a terminal
+that is not in UTF-8 mode would act on one. Other UTF-8 text is
+left as it is.
+
+Every network call is bounded: `curl` gets `--connect-timeout 10 --max-time 30`
+(the policy probe a shorter `--max-time 5`), so a slow or unreachable server or
+IdP fails the command instead of hanging the shell. The device flow does not take
+the IdP's timers as given: the polling `interval` is clamped to 1-30 seconds (5
+when missing or not a number) and `expires_in` to 1-1800 seconds (300 when missing
+or not a number), including after a `slow_down` reply.
 
 Bearer tokens, refresh tokens, device codes and the client secret are never
 passed to `curl` or `jq` as command-line arguments, where any local user could
@@ -339,9 +351,11 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 | `cssh: signing failed (HTTP 401): ...`                      | SPNEGO auth was rejected. Common causes: keytab kvno mismatch with the KDC, clock skew >5 min, no TGT. |
 | sshd rejects with `Certificate option "permit-pty" corrupt` | Server-side config bug — a flag-style cert extension was given a non-empty value. Fix the YAML.        |
 | ssh asks for a password                                     | The cert was issued for a different principal than the SSH login name. Use `--principals <login>`.     |
+| `cssh: the public key path must end in .pub; ...`          | `CSSH_PUBKEY`/`--pubkey` names a file without the `.pub` suffix, usually the private key. Pass the `.pub` file. |
+| `cssh: <path> is not a single-line public key ...`          | The file is not exactly one `<type> <base64> [comment]` line, or it mentions `PRIVATE KEY`. `cssh` uploads the file as is, so it refuses anything else before sending. |
 | `cssh: OIDC auth needs CSSH_OIDC_ISSUER and CSSH_OIDC_CLIENT_ID` | `CSSH_AUTH=oidc`/`--oauth` but the issuer/client aren't set. Set them (see [OIDC authentication](#oidc-authentication-device-flow)). |
 | `cssh: issuer advertises no device_authorization_endpoint`  | The IdP's discovery doc lacks device-grant support, or the client isn't allowed to use it. Enable the device flow for the client. |
-| `cssh: device code expired ...`                             | You didn't approve in the browser in time. Run `cssh --oauth` again.                                   |
+| `cssh: device code expired ...`                             | You didn't approve in the browser in time (at most 30 minutes, whatever the IdP offered). Run `cssh --oauth` again. |
 | OIDC user gets `signing failed (HTTP 403)`                  | The token's groups claim matches no `oidc_groups:` group for the principal requested.                  |
 
 If a cached cert seems wrong, the safest reset is:
@@ -430,6 +444,14 @@ to the privileged session supervisor. Authentication, certificate issuance, and
 proof of ownership of the original SSH key take place on your local workstation.
 Keep your local Kerberos ticket or OIDC authentication available. An encrypted
 private key must be unlocked in your local ssh-agent.
+
+The local helper checks the renewed certificate before it hands it on: the CA's
+signature must verify and the certificate must be valid now, in addition to
+carrying the same identity and policy as the original. For an RSA key the
+ownership proof is an `rsa-sha2-512` signature, never the SHA-1 `ssh-rsa` form;
+if the key's signer (for example an old agent) cannot produce that, the renewal
+is refused. The remote `logsh extend` must therefore accept `rsa-sha2-512`
+proofs for RSA keys. ECDSA keys are unaffected.
 
 Renewal never prompts. The workstation helper runs `cssh` without a terminal while
 the session is open, so with OIDC it may use a cached token or refresh it silently,

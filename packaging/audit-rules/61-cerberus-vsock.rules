@@ -34,6 +34,23 @@
 # it fails to load on some architecture, delete just this line -- the other two
 # rules are independent of it.
 #
+# The arch=b32 rules matter on x86-64 beyond socketcall: the eBPF tracepoint
+# detector does not see ANY ia32-compat syscall there (kernel header
+# arch/x86/include/asm/ftrace.h, ARCH_TRACE_IGNORE_COMPAT_SYSCALLS), so for a
+# 32-bit process's direct connect these two b32 rules are the only detective
+# coverage short of the LSM gate (docs/vsock-connect-detection.md section 7.1).
+#
+# Host-wide audit settings are NOT set here, on purpose: they affect every audit
+# user on the host. But this rule logs every connect(2), so size them for that
+# load in a rules file that loads first (e.g. 10-base-config.rules):
+#   -b <n>   kernel backlog: records buffered before the kernel must drop one.
+#            Check headroom with `auditctl -s` (backlog vs backlog_limit).
+#   -f <m>   failure mode when a record cannot be queued: 0 silent, 1 printk
+#            and carry on, 2 panic (fail closed for the host).
+# cerberus-vsock-watch alerts when `lost` in `auditctl -s` grows, when the audit
+# switch is turned off (`auditctl -e 0`) and when the audit daemon goes away.
+# See docs/vsock-connect-detection.md section 4.4.
+#
 # After editing rule files, reload with: augenrules --load (or
 # `service auditd restart` on distros without augenrules). Verify with:
 #   auditctl -l | grep cerberus_vsock_watch

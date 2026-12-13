@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,8 +106,12 @@ func idleEvictAfter(rps rate.Limit, burst int) time.Duration {
 }
 
 // allow reports whether one event is currently permitted for principal.
-// It is safe for concurrent use.
+// The bucket key is the lower-cased principal, so spellings that differ only in
+// case (a directory that ignores case would accept all of them for one user)
+// share one bucket; the caller's own string is untouched. It is safe for
+// concurrent use.
 func (p *principalLimiter) allow(principal string) bool {
+	principal = strings.ToLower(principal)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()

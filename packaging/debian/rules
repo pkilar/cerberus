@@ -87,7 +87,10 @@ override_dh_auto_install-arch:
 	install -D -m 0644 ssh-cert-api/configs/config-example.yaml \
 		debian/cerberus-api/usr/share/cerberus/config.yaml.example
 	# Still own /etc/cerberus: it is where the operator puts the config.yaml
-	# derived from that template, and nothing else creates it now.
+	# derived from that template, and nothing else creates it now. The archive
+	# carries root:root (the cerberus group does not exist at build time, and
+	# dh_fixperms normalises directories to 0755 whatever is asked for here);
+	# cerberus-api.tmpfiles sets the real root:cerberus 0750 after sysusers.
 	install -d -m 0750 debian/cerberus-api/etc/cerberus
 	install -D -m 0755 ssh-cert-signer/ssh-cert-signer \
 		debian/cerberus-signer/usr/bin/ssh-cert-signer

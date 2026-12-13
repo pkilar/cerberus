@@ -1,6 +1,12 @@
 # Use a minimal base image for the enclave's root filesystem.
 # amazonlinux is a good choice as it's lightweight and standard for AWS.
-FROM amazonlinux:latest
+#
+# The base is pinned by the digest of its multi-arch image index (linux/amd64 and
+# linux/arm64), so PCR0 does not move when the tag does. 2023 is the line that
+# `latest` points at. Refresh the digest deliberately (Dependabot proposes it too)
+# and update the KMS policy's PCR0 from the new manifest before deploying:
+#   docker buildx imagetools inspect amazonlinux:2023   # "Digest:" is the index digest
+FROM amazonlinux:2023@sha256:0b8460a39462f1efd41152593a6aa68e48b6a203fe45784196656c0792bba11f
 
 # Set the working directory inside the container.
 WORKDIR /app

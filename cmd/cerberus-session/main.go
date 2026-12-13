@@ -126,6 +126,48 @@ func matchingSigner(key string, public ssh.PublicKey) (ssh.Signer, io.Closer, er
 	c.Close()
 	return nil, nil, errors.New("original key not present in ssh-agent")
 }
+
+// proofSignature signs the renewal challenge with the original key. For an RSA
+// key (also when the signer is backed by a certificate for it) Sign would
+// produce an ssh-rsa signature, which is SHA-1, so it is asked for rsa-sha2-512
+// instead; a signer that cannot be asked, or that answers with something else,
+// is refused rather than falling back. Other key types have a single algorithm.
+func proofSignature(signer ssh.Signer, data []byte) (*ssh.Signature, error) {
+	pub := signer.PublicKey()
+	if cert, ok := pub.(*ssh.Certificate); ok {
+		pub = cert.Key
+	}
+	if pub.Type() != ssh.KeyAlgoRSA {
+		return signer.Sign(rand.Reader, data)
+	}
+	algorithmSigner, ok := signer.(ssh.AlgorithmSigner)
+	if !ok {
+		return nil, errors.New("RSA signer cannot select a signature algorithm")
+	}
+	if multi, ok := signer.(ssh.MultiAlgorithmSigner); ok && !slices.Contains(multi.Algorithms(), ssh.KeyAlgoRSASHA512) {
+		return nil, fmt.Errorf("RSA signer does not offer %s", ssh.KeyAlgoRSASHA512)
+	}
+	sig, err := algorithmSigner.SignWithAlgorithm(rand.Reader, data, ssh.KeyAlgoRSASHA512)
+	if err != nil {
+		return nil, err
+	}
+	if sig.Format != ssh.KeyAlgoRSASHA512 {
+		return nil, fmt.Errorf("RSA signer produced a %s signature, want %s", sig.Format, ssh.KeyAlgoRSASHA512)
+	}
+	return sig, nil
+}
+
+// verifyRenewed checks that c is signed by its own signature key and is valid at
+// this moment. changedField has already tied that key to the original's CA, so
+// this is what makes the CA's signature, not just the matching fields, count.
+func verifyRenewed(c *ssh.Certificate) error {
+	if len(c.ValidPrincipals) == 0 {
+		return errors.New("certificate has no principals")
+	}
+	checker := &ssh.CertChecker{SupportedCriticalOptions: slices.Collect(maps.Keys(c.CriticalOptions))}
+	return checker.CheckCert(c.ValidPrincipals[0], c)
+}
+
 func (b *bridge) renew(ctx context.Context, r request) response {
 	if r.Serial != b.original.Serial || len(r.Challenge) != len(challengePrefix)+32 || !bytes.HasPrefix(r.Challenge, []byte(challengePrefix)) {
 		return response{Error: "invalid renewal challenge"}
@@ -178,11 +220,16 @@ func (b *bridge) renew(ctx context.Context, r request) response {
 		slog.Warn("session.renew.policy_changed", "field", field, "key_id", b.original.KeyId, "serial", b.original.Serial)
 		return response{Error: "renewed certificate changed identity or policy"}
 	}
+	if err := verifyRenewed(c); err != nil {
+		slog.Warn("session.renew.invalid_cert", "reason", err.Error(), "key_id", b.original.KeyId, "serial", b.original.Serial)
+		return response{Error: "renewed certificate changed identity or policy"}
+	}
 	if c, ok := b.agentConnection.(net.Conn); ok {
 		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	}
-	sig, e := b.signer.Sign(rand.Reader, r.Challenge)
+	sig, e := proofSignature(b.signer, r.Challenge)
 	if e != nil {
+		slog.Warn("session.renew.proof_failed", "reason", e.Error(), "key_id", b.original.KeyId, "serial", b.original.Serial)
 		return response{Error: "original key could not sign renewal proof"}
 	}
 	return response{Certificate: string(ssh.MarshalAuthorizedKey(c)), Signature: sig}

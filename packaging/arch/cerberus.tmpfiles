@@ -2,5 +2,11 @@
 # systemd-tmpfiles creates them via pacman's hook, after the cerberus user
 # exists). The API service declares ReadWritePaths=/var/log/cerberus, so this
 # directory must exist before it starts.
+#
+# /etc/cerberus is root:cerberus 0750: the API runs as cerberus and must traverse
+# it to read config.yaml. The package archive cannot carry that ownership (the
+# group does not exist when the package is built), so tmpfiles sets it after
+# sysusers has created the group, on install and again on every upgrade.
 #Type Path               Mode UID      GID      Age Argument
 d     /var/log/cerberus  0750 cerberus cerberus -
+d     /etc/cerberus      0750 root     cerberus -

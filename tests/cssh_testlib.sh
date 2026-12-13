@@ -35,6 +35,7 @@ done
 # Resolve the real binaries before any stub shadows them on PATH.
 REAL_SSH_KEYGEN=$(command -v ssh-keygen)
 REAL_JQ=$(command -v jq)
+REAL_DATE=$(command -v date)
 # shellcheck disable=SC2034  # read by the suites that source this file
 REAL_CURL=$(command -v curl 2>/dev/null || true)
 
@@ -68,6 +69,11 @@ fail() {
 # and config alike so the same stub serves a client that passes them either way.
 #
 # jq is the real one behind a wrapper that appends its argv to the same argv log.
+#
+# sleep does not sleep: it appends its argument to $STUB_SLEEP_LOG and moves a
+# fake clock forward by that many seconds ($STUB_CLOCK_OFFSET), which the date
+# stub adds to `date +%s`. A device-flow login therefore takes no wall time, yet
+# its poll interval and its deadline can both be observed.
 write_stubs() {
     cat >"$SANDBOX/bin/curl" <<'STUB'
 #!/bin/sh
@@ -116,9 +122,15 @@ case "$url" in
                 fi
                 ;;
         esac
+        # STUB_TOKEN_ERROR=<error>: answer every device-code poll with that OAuth error.
         # STUB_PENDING_N=<n>: answer the first n device-code polls "authorization_pending".
         case "$all" in
             *device_code=*)
+                if [ -n "${STUB_TOKEN_ERROR:-}" ]; then
+                    printf '{"error":"%s"}\n' "$STUB_TOKEN_ERROR" >"$outfile"
+                    printf '400'
+                    exit 0
+                fi
                 if [ -n "${STUB_PENDING_N:-}" ]; then
                     polls=$(cat "$STUB_PENDING_FILE" 2>/dev/null || echo 0)
                     if [ "$polls" -lt "$STUB_PENDING_N" ]; then
@@ -161,6 +173,24 @@ for a in "\$@"; do printf '%s\n' "\$a" >>"\$STUB_CURL_ARGV"; done
 exec "$REAL_JQ" "\$@"
 STUB
 
+    cat >"$SANDBOX/bin/sleep" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$1" >>"$STUB_SLEEP_LOG"
+off=$(cat "$STUB_CLOCK_OFFSET" 2>/dev/null || echo 0)
+echo $((off + $1)) >"$STUB_CLOCK_OFFSET"
+exit 0
+STUB
+
+    cat >"$SANDBOX/bin/date" <<STUB
+#!/bin/sh
+if [ "\$#" -eq 1 ] && [ "\$1" = '+%s' ]; then
+    off=\$(cat "\$STUB_CLOCK_OFFSET" 2>/dev/null || echo 0)
+    echo \$(( \$("$REAL_DATE" +%s) + off ))
+    exit 0
+fi
+exec "$REAL_DATE" "\$@"
+STUB
+
     cat >"$SANDBOX/bin/klist" <<'STUB'
 #!/bin/sh
 exit 0
@@ -182,6 +212,7 @@ exec "$REAL_SSH_KEYGEN" "\$@"
 STUB
 
     chmod +x "$SANDBOX/bin/curl" "$SANDBOX/bin/jq" "$SANDBOX/bin/klist" \
+        "$SANDBOX/bin/sleep" "$SANDBOX/bin/date" \
         "$SANDBOX/bin/ssh" "$SANDBOX/bin/ssh-keygen" \
         || fail "could not make the stubs executable"
 }
@@ -225,6 +256,10 @@ setup() {
     STUB_CURL_CFG="$SANDBOX/curl-cfg"
     STUB_CURL_URLS="$SANDBOX/curl-urls"
     : >"$STUB_CURL_ARGV"; : >"$STUB_CURL_CFG"; : >"$STUB_CURL_URLS"
+    STUB_SLEEP_LOG="$SANDBOX/sleep-log"
+    STUB_CLOCK_OFFSET="$SANDBOX/clock-offset"
+    : >"$STUB_SLEEP_LOG"; echo 0 >"$STUB_CLOCK_OFFSET"
+    export STUB_SLEEP_LOG STUB_CLOCK_OFFSET
 
     CSSH_PUBKEY="$PUBKEY"
     CERBERUS_URL="https://cerberus.test"
@@ -241,7 +276,7 @@ setup() {
         STUB_CURL_ARGV STUB_CURL_CFG STUB_CURL_URLS
     STUB_PENDING_FILE="$SANDBOX/pending-polls"
     export STUB_PENDING_FILE
-    unset STUB_SIGN_CODE STUB_SIGN_BODY_FILE STUB_DEVICE_FILE STUB_REFRESH_CODE STUB_PENDING_N STUB_DISCOVERY_FILE STUB_DEVICE_CODE
+    unset STUB_SIGN_CODE STUB_SIGN_BODY_FILE STUB_DEVICE_FILE STUB_REFRESH_CODE STUB_PENDING_N STUB_TOKEN_ERROR STUB_DISCOVERY_FILE STUB_DEVICE_CODE
 }
 
 # mint_cert <dest> <serial>: a certificate for the sandbox key, as the server
@@ -279,6 +314,7 @@ write_token_cache() {
 # calls that test setup itself made through the jq wrapper.
 clear_logs() {
     : >"$SSH_LOG"; : >"$STUB_CURL_ARGV"; : >"$STUB_CURL_CFG"; : >"$STUB_CURL_URLS"
+    : >"$STUB_SLEEP_LOG"; echo 0 >"$STUB_CLOCK_OFFSET"
 }
 
 # run_cssh clears the logs, then calls cssh with the given arguments.

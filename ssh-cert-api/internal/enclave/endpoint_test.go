@@ -2,8 +2,10 @@ package enclave
 
 import (
 	"context"
+	"errors"
 	"net"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -90,5 +92,142 @@ func TestDialSignerErrors(t *testing.T) {
 			_ = conn.Close()
 			t.Errorf("expected error for endpoint %q, got nil", ep)
 		}
+	}
+}
+
+// stubVSockDial swaps the VSOCK dial for the duration of a test. The tests that
+// use it must not run in parallel: the seam is package state.
+func stubVSockDial(t *testing.T, f func(ctx context.Context, cid, port uint32) (net.Conn, error)) {
+	t.Helper()
+	orig := vsockDial
+	vsockDial = f
+	t.Cleanup(func() { vsockDial = orig })
+}
+
+// TestDialSigner_VSockDialHonoursContext covers the production dial and the
+// vsock:// endpoint: a dial that is still in progress when the context is
+// cancelled must return promptly with the context's error, not wait for the
+// kernel's connect to finish.
+func TestDialSigner_VSockDialHonoursContext(t *testing.T) {
+	for _, tc := range []struct{ name, endpoint string }{
+		{"production default", ""},
+		{"vsock endpoint", "vsock://16:5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(SignerEndpointEnv, tc.endpoint)
+			started := make(chan struct{})
+			stubVSockDial(t, func(ctx context.Context, _, _ uint32) (net.Conn, error) {
+				close(started)
+				<-ctx.Done() // a connect that never completes on its own
+				return nil, ctx.Err()
+			})
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			type result struct {
+				conn net.Conn
+				err  error
+			}
+			res := make(chan result, 1)
+			go func() {
+				c, err := dialSigner(ctx, 16)
+				res <- result{c, err}
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("dialSigner never reached the VSOCK dial")
+			}
+			cancel()
+			select {
+			case r := <-res:
+				if !errors.Is(r.err, context.Canceled) {
+					t.Errorf("dialSigner error = %v, want context.Canceled", r.err)
+				}
+				if r.conn != nil {
+					t.Errorf("dialSigner returned a non-nil conn %v alongside the error", r.conn)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("dialSigner did not return after its context was cancelled")
+			}
+		})
+	}
+}
+
+// TestDialSigner_VSockDialSuccessAndTarget checks the normal path: the conn the
+// dial produces is what dialSigner returns, with the CID and port the caller
+// (default) or the endpoint (vsock://) names.
+func TestDialSigner_VSockDialSuccessAndTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint string
+		wantCID        uint32
+		wantPort       uint32
+	}{
+		{"production default", "", 16, 5000},
+		{"vsock endpoint", "vsock://7:1234", 7, 1234},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(SignerEndpointEnv, tc.endpoint)
+			server, client := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			var gotCID, gotPort uint32
+			stubVSockDial(t, func(_ context.Context, cid, port uint32) (net.Conn, error) {
+				gotCID, gotPort = cid, port
+				return client, nil
+			})
+
+			conn, err := dialSigner(t.Context(), 16)
+			if err != nil {
+				t.Fatalf("dialSigner: %v", err)
+			}
+			if conn != client {
+				t.Errorf("dialSigner returned %v, want the conn the VSOCK dial produced", conn)
+			}
+			if gotCID != tc.wantCID || gotPort != tc.wantPort {
+				t.Errorf("dialled cid=%d port=%d, want cid=%d port=%d", gotCID, gotPort, tc.wantCID, tc.wantPort)
+			}
+		})
+	}
+}
+
+// TestDialSigner_VSockDialErrorIsUntypedNil guards the nil-interface trap: a
+// failed dial must hand back a nil net.Conn, not a nil pointer inside one.
+func TestDialSigner_VSockDialErrorIsUntypedNil(t *testing.T) {
+	t.Setenv(SignerEndpointEnv, "")
+	wantErr := errors.New("dial refused")
+	stubVSockDial(t, func(context.Context, uint32, uint32) (net.Conn, error) { return nil, wantErr })
+
+	conn, err := dialSigner(t.Context(), 16)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("dialSigner error = %v, want %v", err, wantErr)
+	}
+	if conn != nil {
+		t.Errorf("dialSigner conn = %#v, want an untyped nil", conn)
+	}
+}
+
+// TestVSockDial_DefaultHonoursCancelledContext runs the real default dial (no
+// stub) with an already-cancelled context. A dial that honours its context
+// returns context.Canceled without waiting for the kernel; one built on the
+// context-free vsock.Dial reaches connect(2) and fails with the host's own
+// error (or hangs). Hosts without AF_VSOCK cannot run it.
+func TestVSockDial_DefaultHonoursCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	conn, err := vsockDial(ctx, 16, 5000)
+	if conn != nil {
+		_ = conn.Close()
+		t.Fatalf("dial with a cancelled context returned a connection %v", conn)
+	}
+	for _, unsupported := range []error{syscall.EAFNOSUPPORT, syscall.EPROTONOSUPPORT, syscall.EPERM, syscall.EACCES} {
+		if errors.Is(err, unsupported) {
+			t.Skipf("AF_VSOCK sockets are not available here: %v", err)
+		}
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("dial error = %v, want context.Canceled", err)
 	}
 }

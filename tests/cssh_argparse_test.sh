@@ -7,6 +7,9 @@
 #  * When cssh generates a first key it chmods the key's directory to 700. It must
 #    do that only for a directory it just created: a pre-existing /srv/shared or
 #    `.` is not cssh's to tighten.
+#  * The key file cssh uploads must be a public key. `--pubkey ~/.ssh/mykey` (the
+#    private half) used to be read and sent to the server; the path must end in
+#    .pub and the file must hold exactly one `<type> <base64> [comment]` line.
 #
 #     bash tests/cssh_argparse_test.sh
 #     zsh  tests/cssh_argparse_test.sh
@@ -112,6 +115,119 @@ test_autogen_creates_ecdsa_p384_at_default_path() {
     esac
 }
 
+assert_nothing_sent() {
+    [ ! -s "$STUB_CURL_URLS" ] || fail "curl must not have been called: $(cat "$STUB_CURL_URLS")"
+    if grep -Fq -- 'PRIVATE KEY' "$STUB_CURL_ARGV" "$STUB_CURL_CFG"; then
+        fail "private key material reached curl"
+    fi
+    return 0
+}
+
+# stage_privkey <name>: put a private key at $SANDBOX/<name>, so that a test
+# for $SANDBOX/<name>.pub is refused for the content it names and not because
+# the matching private key is missing.
+stage_privkey() {
+    cp "$SANDBOX/.ssh/id_ecdsa" "$SANDBOX/$1" || fail "could not stage a private key"
+}
+
+# A path that does not end in .pub is refused before anything is sent: it is the
+# private key, or at least not something to upload.
+test_pubkey_flag_without_pub_suffix_is_refused() {
+    setup
+    mint_cert "$SERVER_CERT" 410
+    run_cssh --sign-only --force --pubkey "$SANDBOX/.ssh/id_ecdsa" host
+    assert_rc 2
+    assert_stderr_contains ".pub"
+    assert_nothing_sent
+}
+
+test_env_pubkey_without_pub_suffix_is_refused() {
+    setup
+    mint_cert "$SERVER_CERT" 411
+    CSSH_PUBKEY="$SANDBOX/.ssh/id_ecdsa"
+    run_cssh --sign-only --force host
+    assert_rc 2
+    assert_stderr_contains ".pub"
+    assert_nothing_sent
+}
+
+# A .pub name does not make the content a public key.
+test_pub_file_holding_a_private_key_is_refused() {
+    setup
+    mint_cert "$SERVER_CERT" 412
+    stage_privkey stolen
+    cp "$SANDBOX/.ssh/id_ecdsa" "$SANDBOX/stolen.pub" || fail "could not stage the file"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/stolen.pub" host
+    assert_rc 2
+    assert_stderr_contains "public key"
+    assert_nothing_sent
+}
+
+test_pub_file_with_two_lines_is_refused() {
+    setup
+    mint_cert "$SERVER_CERT" 413
+    stage_privkey two
+    { cat "$PUBKEY"; cat "$PUBKEY"; } >"$SANDBOX/two.pub" || fail "could not stage the file"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/two.pub" host
+    assert_rc 2
+    assert_stderr_contains "public key"
+    assert_nothing_sent
+}
+
+# One valid line followed by a private key is two lines, and mentions PRIVATE KEY.
+test_pub_file_with_a_private_key_appended_is_refused() {
+    setup
+    mint_cert "$SERVER_CERT" 414
+    stage_privkey mixed
+    { cat "$PUBKEY"; cat "$SANDBOX/.ssh/id_ecdsa"; } >"$SANDBOX/mixed.pub" || fail "could not stage the file"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/mixed.pub" host
+    assert_rc 2
+    assert_nothing_sent
+}
+
+test_pub_file_that_is_not_a_key_line_is_refused() {
+    setup
+    mint_cert "$SERVER_CERT" 415
+    stage_privkey junk
+    printf 'hello\n' >"$SANDBOX/junk.pub" || fail "could not stage the file"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/junk.pub" host
+    assert_rc 2
+    assert_nothing_sent
+    printf 'ecdsa-sha2-nistp384 AAAA\001AAAA\n' >"$SANDBOX/junk.pub" || fail "could not stage the file"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/junk.pub" host
+    assert_rc 2
+    assert_nothing_sent
+}
+
+test_pub_path_that_is_a_directory_is_refused() {
+    setup
+    mint_cert "$SERVER_CERT" 416
+    stage_privkey dir
+    mkdir "$SANDBOX/dir.pub" || fail "could not stage the directory"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/dir.pub" host
+    assert_nothing_sent
+    [ "$CSSH_RC" -ne 0 ] || fail "a directory was accepted as the public key"
+}
+
+# The normal case is untouched: a public key with its trailing newline, with and
+# without a comment, and one without the trailing newline.
+test_normal_pub_file_still_signs() {
+    setup
+    mint_cert "$SERVER_CERT" 417
+    run_cssh --sign-only --force --pubkey "$PUBKEY" host
+    assert_ok
+    grep -Fxq 'https://cerberus.test/sign' "$STUB_CURL_URLS" || fail "no /sign call: $(cat "$STUB_CURL_URLS")"
+    stage_privkey nocomment
+    awk '{print $1, $2}' "$PUBKEY" >"$SANDBOX/nocomment.pub"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/nocomment.pub" host
+    assert_ok
+    stage_privkey nonl
+    printf '%s' "$(cat "$PUBKEY")" >"$SANDBOX/nonl.pub"
+    run_cssh --sign-only --force --pubkey "$SANDBOX/nonl.pub" host
+    assert_ok
+    grep -Fxq 'https://cerberus.test/sign' "$STUB_CURL_URLS" || fail "no /sign call: $(cat "$STUB_CURL_URLS")"
+}
+
 run_tests \
     test_pubkey_without_value \
     test_principals_without_value \
@@ -121,4 +237,12 @@ run_tests \
     test_existing_key_directory_keeps_its_mode \
     test_current_directory_keeps_its_mode \
     test_created_key_directory_is_private \
-    test_autogen_creates_ecdsa_p384_at_default_path
+    test_autogen_creates_ecdsa_p384_at_default_path \
+    test_pubkey_flag_without_pub_suffix_is_refused \
+    test_env_pubkey_without_pub_suffix_is_refused \
+    test_pub_file_holding_a_private_key_is_refused \
+    test_pub_file_with_two_lines_is_refused \
+    test_pub_file_with_a_private_key_appended_is_refused \
+    test_pub_file_that_is_not_a_key_line_is_refused \
+    test_pub_path_that_is_a_directory_is_refused \
+    test_normal_pub_file_still_signs

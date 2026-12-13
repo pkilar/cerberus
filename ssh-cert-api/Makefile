@@ -15,6 +15,13 @@ BINARY_PATH=./$(BINARY_NAME)
 # the top-level VERSION file.
 VERSION := $(shell cat $(CURDIR)/../VERSION)
 
+# Environment for the release builds: a static, CGO-free binary (the packaged
+# builds do the same; the enclave has no libc to link against) with the builder's
+# paths and VCS state kept out of it (-trimpath, -buildvcs=false), so two builds of
+# the same commit from different checkouts do not differ by those inputs.
+BUILDENV = CGO_ENABLED=0
+BUILDFLAGS = -trimpath -buildvcs=false
+
 # Build flags for stripped release binary
 LDFLAGS_STRIP = -ldflags="-s -w -X github.com/pkilar/cerberus/version.Version=$(VERSION)"
 
@@ -24,8 +31,8 @@ all: build
 # Build the application binary
 build:
 	@echo "Building $(BINARY_NAME)..."
-	GOOS=linux GOARCH=amd64 $(GOBUILD) $(LDFLAGS_STRIP) -v -o $(BINARY_PATH).amd64 ./cmd/ssh-cert-api
-	GOOS=linux GOARCH=arm64 $(GOBUILD) $(LDFLAGS_STRIP) -v -o $(BINARY_PATH).arm64 ./cmd/ssh-cert-api
+	GOOS=linux GOARCH=amd64 $(BUILDENV) $(GOBUILD) $(BUILDFLAGS) $(LDFLAGS_STRIP) -v -o $(BINARY_PATH).amd64 ./cmd/ssh-cert-api
+	GOOS=linux GOARCH=arm64 $(BUILDENV) $(GOBUILD) $(BUILDFLAGS) $(LDFLAGS_STRIP) -v -o $(BINARY_PATH).arm64 ./cmd/ssh-cert-api
 
 # Clean build artifacts
 clean:

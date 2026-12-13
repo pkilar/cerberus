@@ -209,7 +209,7 @@ groups:
 It is constrained so it stays safe:
 
 - **Realm allowlist** (`self_principal.realms`): only callers whose Kerberos realm is listed may self-issue. This blocks the cross-realm collision where `jsmith@FOO.COM` and `jsmith@BAR.COM` would both map onto local account `jsmith`. Single-realm shops list their one realm.
-- **Denylist** (`self_principal.deny`): short uids that may never be self-issued **by their own principal**, in any of the three ways above. There is **no hardcoded floor on `root`** — self_principal is the intended replacement for static root SSH keys, so a caller whose own uid is `root` (e.g. a Kerberos principal `root@REALM` used for host-to-host automation) is self-issued a `root` cert like any other uid, as long as their realm is allowlisted. Add `root` to `deny` yourself if you want to keep blocking it; add your other shared/role accounts (`deploy`, `postgres`, …) either way. Note this denylist is keyed on the *requesting caller's own uid*, not on principal names in a request — it never blocks `jsmith` from requesting `root` through a group that actually grants it, even if `root` sits on `self_principal.deny`.
+- **Denylist** (`self_principal.deny`): short uids that may never be self-issued **by their own principal**, in any of the three ways above. There is **no hardcoded floor on `root`** — self_principal is the intended replacement for static root SSH keys, so a caller whose own uid is `root` (e.g. a Kerberos principal `root@REALM` used for host-to-host automation) is self-issued a `root` cert like any other uid, as long as their realm is allowlisted. Add `root` to `deny` yourself if you want to keep blocking it (entries match case-insensitively, so `Root@REALM` is refused too); add your other shared/role accounts (`deploy`, `postgres`, …) either way. Note this denylist is keyed on the *requesting caller's own uid*, not on principal names in a request — it never blocks `jsmith` from requesting `root` through a group that actually grants it, even if `root` sits on `self_principal.deny`.
 - **This path is independent of group membership.** The self-eligibility check (`selfEligibleUID`) never consults Casbin or group config, so no group the caller belongs to — or doesn't belong to — can block or override whether the caller's own uid is self-issuable; the realm allowlist and denylist above are the only gates. Group config only decides what *other* principals, if any, are combined into the same request.
 - **Cert parameters** come from `self_principal.certificate_rules` when the caller's own uid is granted alone, or from the matching group's `certificate_rules` when combined with a group grant; in both cases `self_principal.certificate_rules.allowed_principals` is ignored (the principal is the uid).
 - **The server is still the final gate.** A self-issued `jsmith` cert only opens accounts sshd authorizes for principal `jsmith` (by default the local account named `jsmith`, or an [AuthorizedPrincipalsFile](#authorizedprincipalsfile-advanced-1-to-1-mapping) mapping). In a fleet where accounts are provisioned per-human with matching names, the blast radius is exactly the user's own account. Pair it with `AuthorizedPrincipalsFile` for explicit identity→account mapping.
@@ -233,9 +233,10 @@ In the `cssh` client: `cssh --self --sign-only` explicitly fetches your own cert
 
 - **Scoping is per-realm, deliberately.** Only principals whose realm is listed are stripped; identities in unlisted realms keep the full `uid@REALM` form. `alice@EXAMPLE.COM` and `alice@OTHER.COM` therefore never collapse onto the same `members:` entry unless you list **both** realms — do that only if that collision is intended.
 - **When enabled, write `members:` for the listed realms as bare names.** With `strip_realms: ["REALM.COM"]`, the lookup key for `alice@REALM.COM` becomes `alice`, so the group must list `alice`, not `alice@REALM.COM` (the latter would no longer match). Members in *unlisted* realms are still listed in full form.
+- **A username that contains `@` is never stripped.** The realm is removed only when what remains has no `@` of its own. An identity such as `bob@PARTNER.COM` authenticated in the stripped realm `DEV.EXAMPLE.COM` (Kerberos principal `bob@PARTNER.COM@DEV.EXAMPLE.COM`, or an e-mail style username) is no longer matched by its short form: list it in full (`bob@PARTNER.COM@DEV.EXAMPLE.COM`). Before this rule it was reduced to `bob@PARTNER.COM` and could match a member entry written for a different realm.
 - **LDAP-backed groups are unaffected.** `strip_realms` touches only the static `members:` lookup. The LDAP resolver always receives the full `uid@REALM` string, so realm routing for `ldap_groups:` is unchanged.
 - **Matching is case-sensitive.** Kerberos realms are conventionally uppercase; a lowercase entry strips nothing and is surfaced at startup as `slog.Warn("config.strip_realm.lowercase", "key", ...)`. A blank/whitespace entry is a hard startup failure.
-- Audit logs (`auth.success`, `sign.request`) and the per-principal rate limiter always key on the full `uid@REALM`, regardless of this setting.
+- Audit logs (`auth.success`, `sign.request`) and the per-principal rate limiter always key on the full `uid@REALM`, regardless of this setting (the limiter folds the key to lower case, so `Alice@REALM` and `alice@REALM` share one bucket; the logs and KeyID keep the exact spelling).
 
 ### OIDC / OAuth Bearer Authentication
 
@@ -291,7 +292,7 @@ groups:
 - **Group authorization is namespace-isolated.** An OIDC request resolves membership *only* from `oidc_groups`, never static `members:` or LDAP, so a token's `username_claim` can never grant a Kerberos/LDAP group even if `realm` collides with a real realm.
 - **`self_principal` + OIDC needs a trustworthy username claim.** If `self_principal` is enabled *and* the OIDC `realm` is listed in `self_principal.realms`, an OIDC user can self-issue a cert for their `username_claim` value. Use a claim the user cannot edit at the IdP and that is unique per person (`sub` is safest; `email`/`preferred_username` only if the IdP guarantees them). A mutable or non-unique claim would let one user self-issue for another's uid, and also conflates audit logs and rate-limit buckets.
 - **Client tokens are cached on disk.** `cssh` can obtain a token via the OAuth 2.0 Device Authorization Grant (`cssh --oauth` / `CSSH_AUTH=oidc`), caching the access token and (when the IdP grants `offline_access`) a refresh token under `~/.cache/cerberus/oidc-token.json` (mode `0600`) with silent refresh; callers may also supply a token out-of-band. A leaked token — or the cached refresh token — is replayable until it expires or is revoked at the IdP, so treat the cache as a credential and keep `leeway` small (default 60s; > 2m is warned as `config.oauth.leeway_long`). See `docs/cssh.md`.
-- **Network-restrict the bearer edge.** A token that no cached key verifies (unknown or absent `kid`, bad signature) asks for a JWKS refetch in the auth middleware *before* the per-principal rate limiter. The key set is refetched at most once per 30 seconds (successful or not), so a flood of bogus tokens costs the IdP at most two requests a minute and never pushes requests through to it; the flip side is that a rotated IdP signing key is not trusted until up to 30 seconds after the first token signed with it arrives. Protect the edge with the same network ACL you use for `/health` and `/metrics`.
+- **Network-restrict the bearer edge.** A token that no cached key verifies (unknown or absent `kid`, bad signature) asks for a JWKS refetch in the auth middleware *before* the per-principal rate limiter. The key set is refetched at most once per 30 seconds (successful or not), so a flood of bogus tokens costs the IdP at most two requests a minute and never pushes requests through to it; the flip side is that a rotated IdP signing key is not trusted until up to 30 seconds after the first token signed with it arrives. Independently of failures, a cached key set older than 15 minutes is refreshed before it is used, and if that refresh fails verification fails closed (`oidc.jwks.stale`, logged once per outage; `oidc.jwks.recovered` when it ends), so a key the IdP has withdrawn stops being trusted within 15 minutes and an IdP outage longer than that rejects every bearer token. Protect the edge with the same network ACL you use for `/health` and `/metrics`.
 - **Startup couples to the IdP.** Like the LDAP initial-bind probe, the API refuses to start if issuer discovery fails.
 
 **Troubleshooting.**
@@ -398,6 +399,8 @@ make eif-arm64
 ```
 
 An EIF can only be built on hardware of the architecture it targets: `nitro-cli` assembles the image around the kernel and bootstrap blobs under `/usr/share/nitro_enclaves/blobs`, and only the host's architecture is present there. `docker buildx` will happily emulate a foreign-arch container and `nitro-cli` will then fail on the missing blobs, so `make eif` builds only the native one, and `make eif-<other-arch>` refuses up front with that explanation. Build the other architecture on hardware of that architecture. (`ALLOW_CROSS_EIF=1` overrides the refusal for a host that genuinely has the target's blobs installed.)
+
+The enclave image's inputs are fixed so that PCR0 only moves when you change something: the `Dockerfile` pins its base to `amazonlinux:2023@sha256:<index digest>` (the multi-arch index, so both architectures resolve through one pin; the file has the refresh command), and `make build-<arch>` compiles the signer with `CGO_ENABLED=0 -trimpath -buildvcs=false`, so the binary is static and carries neither the builder's paths nor its VCS state. This is **not** a claim that the EIF is bit-for-bit reproducible: file timestamps in the image layers and the `nitro-cli` build itself are still inputs. **The first EIF built from a tree with the pinned base has a different PCR0 from any earlier one** (the base moved, and the binary changed): update the KMS policy's PCR0 condition from the new `pcr-manifest-<arch>.json` before deploying it. Bumping the base digest (Dependabot opens a PR for it) changes PCR0 again.
 
 **Output files:**
 - `ssh-cert-signer/ssh-cert-signer-amd64.eif`
@@ -506,10 +509,14 @@ When installed via RPM, files are placed at standard FHS paths:
 2. Place the Kerberos keytab:
    ```bash
    sudo cp krb5.keytab /etc/cerberus/krb5.keytab
-   sudo chown root:cerberus /etc/cerberus/krb5.keytab
-   sudo chmod 640 /etc/cerberus/krb5.keytab
+   sudo chown cerberus:cerberus /etc/cerberus/krb5.keytab
+   sudo chmod 600 /etc/cerberus/krb5.keytab
    ```
-3. Place TLS certificate and key (update paths in `config.yaml`).
+3. Place TLS certificate and key (update paths in `config.yaml`). The **private key must be owned by the service user (`cerberus`) with mode `0600` or `0400`**; the API refuses to start if `tls_key` is group- or world-accessible (see [TLS private key permissions](#tls-private-key-permissions)).
+   ```bash
+   sudo chown cerberus:cerberus /etc/cerberus/key.pem
+   sudo chmod 600 /etc/cerberus/key.pem
+   ```
 4. **Place the EIF** at `/usr/share/cerberus/ssh-cert-signer.eif`. *Skip this step if you installed the optional `cerberus-signer-eif` package — it already put the EIF there.* Otherwise build (or copy) the EIF, **renaming on copy** to `ssh-cert-signer.eif`. The RPM is per-architecture, so only one EIF arch is ever valid for a given host — the sysconfig points at a single arch-less path:
    ```bash
    # x86_64 host
@@ -718,6 +725,7 @@ See [RPM Packaging](#rpm-packaging) above. After installing the RPMs, follow the
 2. Place TLS certificate and key:
    ```bash
    scp cert.pem key.pem ec2-user@host:/opt/cerberus/
+   ssh ec2-user@host chmod 600 /opt/cerberus/key.pem   # owner-only, owned by the user running the API
    ```
 3. Place the Kerberos keytab:
    ```bash
@@ -848,7 +856,7 @@ GET /metrics
 
 - **No authentication required.** Standard Prometheus exposition format from `promhttp.Handler()`.
 - Exposes `cerberus_sign_*` and `cerberus_enclave_errors_total` (request-path counters), plus the enclave-resource series populated by the background poller in `EnclaveMetricsCollector`:
-  - `cerberus_sign_requests_total` carries an `outcome` label. The key-validation outcomes are `invalid_key` (malformed key, options or trailing data; HTTP 400 `Invalid SSH key`) and `key_not_approved` (a well-formed key outside the CNSA 1.0 key policy; HTTP 400 `SSH key not accepted: ...`). A sustained `key_not_approved` rate means clients still send Ed25519, ECDSA P-256 or RSA-2048 keys.
+  - `cerberus_sign_requests_total` carries an `outcome` label. The key-validation outcomes are `invalid_key` (malformed key, options, extra lines before or after the key, or leading/trailing blanks; HTTP 400 `Invalid SSH key`) and `key_not_approved` (a well-formed key outside the CNSA 1.0 key policy; HTTP 400 `SSH key not accepted: ...`). A sustained `key_not_approved` rate means clients still send Ed25519, ECDSA P-256 or RSA-2048 keys.
   - `cerberus_enclave_cpu_seconds_total{mode="user|nice|system|idle|iowait|irq|softirq"}` - counter, seconds.
   - `cerberus_enclave_memory_bytes{type="total|available|free|buffers|cached"}` - gauge, bytes.
   - `cerberus_enclave_metrics_scrape_errors_total` - counter; increments on every failed VSOCK probe.
@@ -993,10 +1001,16 @@ Use this to move an existing deployment from an Ed25519 (or otherwise non-CNSA 1
 7. Open `cerberus-session` sessions cannot renew across the switch, because renewal requires the same CA key. Users re-run `cssh`. Certificates signed by the old CA stay valid until they expire.
 8. After the longest configured certificate validity has elapsed since the switch, remove the old CA line from every `TrustedUserCAKeys`.
 
+### TLS private key permissions
+
+The API refuses to start (`Refusing to start: tls_key <path> has insecure permissions ...`) when the file named by `tls_key` is readable or writable by group or others, exactly as it does for the keytab. Whoever can read that key can impersonate the API to every client. Required: owned by the service user (`cerberus` in the packaged units), mode `0600` or `0400`.
+
+**Upgrade note:** earlier releases did not check this file. A deployment whose key is group-readable (for example `0640`, `root:cerberus`) stops starting after the upgrade until it is tightened: `sudo chown cerberus:cerberus <tls_key>; sudo chmod 600 <tls_key>`. `make -C ssh-cert-api tls-certs` already writes the key `0600`.
+
 ### Rotating the TLS Certificate
 
 1. Obtain a new TLS certificate and key.
-2. Replace the files at the paths specified in `config.yaml` (`tls_cert`, `tls_key`). Use an ECDSA P-384/P-521 or RSA >= 3072 bit key; any other key still serves but logs `startup.tls_cert.not_approved`. `make -C ssh-cert-api tls-certs` makes a P-384 self-signed certificate for local runs.
+2. Replace the files at the paths specified in `config.yaml` (`tls_cert`, `tls_key`). The new key must be owned by the service user with mode `0600` or `0400`, or the restart below fails. Use an ECDSA P-384/P-521 or RSA >= 3072 bit key; any other key still serves but logs `startup.tls_cert.not_approved`. `make -C ssh-cert-api tls-certs` makes a P-384 self-signed certificate for local runs.
 3. Restart the API service:
    ```bash
    sudo systemctl restart cerberus-api
@@ -1109,6 +1123,7 @@ EIF builds can be done on any build host that has Go, Docker (with `buildx`), `n
 | `listen tcp :8443: bind: address already in use`                                            | Port conflict                  | Check `ss -tlnp \| grep 8443`, stop the conflicting process, or change `listen` in config.yaml                                                                                |
 | `failed to load keytab`                                                                     | Keytab missing or unreadable   | Verify `keytab_path` in config.yaml, check file permissions (`chmod 600`)                                                                                                     |
 | `failed to load TLS certificate`                                                            | Cert/key missing or mismatched | Verify paths in config.yaml, regenerate if needed                                                                                                                             |
+| `Refusing to start: tls_key ... has insecure permissions` | The TLS private key is group- or world-accessible (checked at startup since the release after 0.18.1) | `chown` it to the service user and `chmod 600` (or `400`); see [TLS private key permissions](#tls-private-key-permissions) |
 | `failed to parse config`                                                                    | YAML syntax error              | Validate YAML syntax: `python3 -c "import yaml; yaml.safe_load(open('config.yaml'))"`                                                                                         |
 | `http2: TLSConfig.CipherSuites is missing an HTTP/2-required AES_128_GCM_SHA256 cipher ...` | cerberus-api 0.18.0 bug        | Upgrade to 0.18.1 or later, which serves HTTP/1.1 only. No configuration change avoids it: HTTP/2 over TLS 1.2 requires AES-128-GCM, which the CNSA 1.0 suite list leaves out |
 
@@ -1130,7 +1145,7 @@ EIF builds can be done on any build host that has Go, Docker (with `buildx`), `n
 | `validity duration exceeds maximum allowed 24h` | Requested validity too long          | Reduce `validity` in config.yaml to ≤ 24h                                                   |
 | `failed to parse public key`                    | Malformed SSH public key in request  | Verify the key is a valid SSH public key (e.g., `ssh-keygen -l -f key.pub`)                 |
 | `SSH key not accepted: ... is not an approved key` (HTTP 400, metric `key_not_approved`) | The submitted key is Ed25519, ECDSA P-256, RSA below 3072 bits, a FIDO security key (`sk-*`) or another type outside CNSA 1.0 | The user generates an approved key: `ssh-keygen -t ecdsa -b 384`. `cssh` does this on its own when `~/.ssh/id_ecdsa` is absent; one that points `CSSH_PUBKEY` at an old key must change it. `sign.key.not_approved` in the API log names who sends them |
-| `Invalid SSH key` (HTTP 400, metric `invalid_key`) | The key is malformed, carries `authorized_keys` options, or has trailing data | Send exactly one bare public key line (`ssh-keygen -l -f key.pub` must accept it) |
+| `Invalid SSH key` (HTTP 400, metric `invalid_key`) | The key is malformed, carries `authorized_keys` options, or is not exactly one line (junk or comment lines before it, further lines after it, leading/trailing blanks) | Send exactly one bare public key line (`ssh-keygen -l -f key.pub` must accept it) |
 | `Signing failed` (HTTP 500)                     | Generic signing error                | Check API logs for details; enclave may be unresponsive                                     |
 
 ### Authentication Failures
@@ -1195,7 +1210,7 @@ There is no longer a VSOCK KMS proxy. The host calls `kms:Decrypt` directly over
 | Service won't start after RPM install       | Missing config.yaml                                                                                                       | Copy `/usr/share/cerberus/config.yaml.example` to `/etc/cerberus/config.yaml` and edit it                                  |
 | `run-enclave.sh: EIF file not found`        | EIF not placed at `/usr/share/cerberus/ssh-cert-signer.eif` (the default RPM does not ship it — it bakes in the encrypted CA key) | Copy and rename the matching arch's EIF: `sudo cp ssh-cert-signer-amd64.eif /usr/share/cerberus/ssh-cert-signer.eif` — or install the optional `cerberus-signer-eif` package |
 | `refusing to generate a new CA key … already exists` | `make encrypt-ca-key` guards against clobbering existing CA key material (`ca_key`/`ca_key.pub`/`ca_key.enc`) | Intended for a deliberate rotation only. Remove the old material first: `make -C ssh-cert-signer clean-ca-key`, then re-run |
-| Permission denied on keytab                 | Wrong ownership                                                                                                           | `sudo chown root:cerberus /etc/cerberus/krb5.keytab && sudo chmod 640 /etc/cerberus/krb5.keytab`                     |
+| Permission denied on keytab                 | Not owned by `cerberus`                                                                                                   | `sudo chown cerberus:cerberus /etc/cerberus/krb5.keytab && sudo chmod 600 /etc/cerberus/krb5.keytab`                     |
 
 ### Diagnostic Commands
 

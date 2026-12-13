@@ -60,6 +60,8 @@ For production, add a `Condition` block to the KMS key policy that restricts `km
 
 Replace `ACCOUNT_ID`, `ENCLAVE_INSTANCE_ROLE`, and `PCR0_VALUE_FROM_MANIFEST` with actual values. The PCR0 value comes from `pcr-manifest-{arch}.json` after building the EIF.
 
+> **PCR0 changes whenever an input to the enclave image changes, and releases after 0.18.1 changed two.** The `Dockerfile` builds from `amazonlinux:2023@sha256:<index digest>` (0.18.1 and earlier used the floating `amazonlinux:latest`), and the signer binary is built with `CGO_ENABLED=0 -trimpath -buildvcs=false`. The first EIF built from such a release therefore has a different PCR0 from any EIF built before: update the `kms:RecipientAttestation:PCR0` value from the new manifest **before** deploying it, or the attested `Decrypt` fails. Bumping the pinned base digest changes PCR0 again.
+
 You can also enforce multiple PCR values for stricter validation:
 
 ```json

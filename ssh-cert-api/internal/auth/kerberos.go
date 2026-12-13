@@ -127,6 +127,14 @@ func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*Authentic
 		return nil, err
 	}
 
+	// The ticket's service name is sent in the clear beside the encrypted part, so
+	// any client holding a valid ticket can blank it. gokrb5 then indexes
+	// SName.NameString[0] without a length check (APReq.DecryptAuthenticator) and
+	// panics; refuse before it gets that far.
+	if len(apReq.Ticket.SName.NameString) == 0 {
+		return nil, errors.New("AP-REQ ticket has an empty service name")
+	}
+
 	valid, _, err := service.VerifyAPREQ(apReq, k.settings)
 	if err != nil {
 		return nil, fmt.Errorf("AP-REQ verification failed: %w", err)
