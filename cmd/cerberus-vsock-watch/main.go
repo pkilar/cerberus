@@ -65,6 +65,10 @@ type detectorHealth struct {
 	auditd   bool
 	ebpf     bool
 	ebpfUsed bool // false when started with --disable-ebpf: eBPF was never a detector to lose.
+	// auditHealthy, if set, reports whether the audit detector is keeping up
+	// with the log (AuditWatcher.Healthy). Set once, before any goroutine
+	// reads allHealthy.
+	auditHealthy func() bool
 }
 
 func (h *detectorHealth) markAuditdDown() {
@@ -87,6 +91,11 @@ func (h *detectorHealth) allHealthy() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.auditd {
+		return false
+	}
+	// A detector that is still running but minutes behind its log is as good
+	// as down for the external dead-man's switch.
+	if h.auditHealthy != nil && !h.auditHealthy() {
 		return false
 	}
 	return !h.ebpfUsed || !h.ebpf
@@ -364,6 +373,7 @@ func run() int {
 		Shipper:   asyncShipper,
 		Blocker:   blocker,
 	}
+	health.auditHealthy = auditWatcher.Healthy
 	producersWG.Go(func() {
 		defer recoverDetector("auditd", func() {
 			health.markAuditdDown()

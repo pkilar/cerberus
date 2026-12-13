@@ -222,6 +222,34 @@ which the bounded retry above now resolves in the common case without changing t
 5. *(Phase 2, not in this design):* snapshot `/proc/<pid>/maps`, open FDs, and cmdline on anomaly detection for
    forensics. Adds complexity and its own risk surface; flagged as a follow-up, not required for v1.
 
+**Audit-path behaviour under load and rotation** (`vsockwatch/audit.go`). Every `connect()` on the host is audited,
+so a hostile local process can produce records faster than they are parsed; the watcher is built so that doing so
+does not blind it:
+
+- *Bounded correlation.* Only `SYSCALL` and `SOCKADDR` records are paired; other record types (`PROCTITLE`, `EOE`,
+  ...) never touch the pending map. Unpaired entries expire after 10 s, in arrival order (amortized O(1) per
+  record), and the map is capped at 16384 entries with **oldest-first** eviction, so the newest record, which a
+  real connect's adjacent `SYSCALL`/`SOCKADDR` pair needs, is never the one refused. Evictions are logged as
+  `vsockwatch.audit.pending_overflow` at most once a minute.
+- *Prompt shutdown.* The read loop checks the context at least every 256 lines, so a large backlog cannot delay a
+  stop.
+- *No skipped rotation.* When `audit.log` is replaced, the watcher first reads whatever auditd appended
+  to the file it was tailing between its last read and the rename (the open descriptor still reads that inode),
+  then the numbered rotations (`audit.log.<n>`, `.1` newest) written after that file, oldest first, then reopens
+  `audit.log` from its start. Which rotations are newer follows from their numbers, not their modification times
+  (a clock stepped backwards makes those lie), and all of them are opened before any is read, so a further
+  rotation while one is being read cannot swap a listed file for another. Files older than the one it was tailing
+  are never re-read (stale alerts, stale kills). If numbered files exist but the file it was tailing is not among
+  them, or a listed rotation cannot be opened, records may have been lost (`num_logs` too small, logs removed, or
+  rotation faster than the watcher can follow): `vsockwatch.audit.rotation_gap` is logged and one
+  `detector_tampering` alert ships. Raise `num_logs` in `auditd.conf` if a flood can outrun rotation on your hosts.
+- *Event time and lag.* An audit event carries the time auditd stamped on the record (`msg=audit(<sec>.<ms>:...)`),
+  not the time it was processed. The watcher tracks how far behind that stamp it is; beyond 30 s it logs
+  `vsockwatch.audit.lagging`, ships one `detector_tampering` alert, and `AuditWatcher.Healthy()` turns false, which
+  withholds the heartbeat (§4.4) until the watcher has caught up (`vsockwatch.audit.caught_up`). A detector that is
+  minutes behind is therefore visible to the external dead-man's switch, and the reactive kill (§4.5) knows how old
+  the event is.
+
 ### 4.3 Deployment
 
 - New unit, `cerberus-vsock-watch.service`, packaged alongside `cerberus-api`/`cerberus-signer` in the existing
