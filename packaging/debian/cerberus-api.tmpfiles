@@ -2,5 +2,12 @@
 # this to /usr/lib/tmpfiles.d/cerberus-api.conf and invokes systemd-tmpfiles from
 # the postinst (after systemd-sysusers, so the cerberus user exists). The API
 # service declares ReadWritePaths=/var/log/cerberus, so it must exist first.
+#
+# /etc/cerberus is root:cerberus 0750: the API runs as cerberus and must traverse
+# it to read config.yaml. The package archive cannot carry that ownership (the
+# group does not exist at build time, and dh_fixperms makes it 0755), so tmpfiles
+# sets it after sysusers has created the group: the postinst runs
+# systemd-tmpfiles on install and on every upgrade.
 #Type Path               Mode UID      GID      Age Argument
 d     /var/log/cerberus  0750 cerberus cerberus -
+d     /etc/cerberus      0750 root     cerberus -

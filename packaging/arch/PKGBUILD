@@ -101,7 +101,10 @@ package_cerberus-api() {
         "$pkgdir/usr/share/cerberus/config.yaml.example"
 
     # Still own /etc/cerberus: it is where the operator puts the config.yaml
-    # derived from that template, and nothing else creates it now.
+    # derived from that template, and nothing else creates it now. The archive
+    # carries root:root (the cerberus group does not exist when the package is
+    # built); cerberus.tmpfiles sets root:cerberus 0750 after sysusers, so the
+    # service account can traverse it.
     install -dm750 "$pkgdir/etc/cerberus"
 
     # The cerberus system user/group and the log directory are created
