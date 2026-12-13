@@ -85,6 +85,9 @@ func (e *oidcTestEnv) useFakeClock() *fakeClock {
 	ks.mu.Lock()
 	ks.now = clock.Now
 	ks.lastAttempt = clock.Now()
+	// Age the startup key set from the fake clock's origin too.
+	old := ks.keys.Load()
+	ks.keys.Store(&keySnapshot{all: old.all, byKid: old.byKid, fetchedAt: clock.Now()})
 	ks.mu.Unlock()
 	return clock
 }
@@ -353,5 +356,133 @@ func TestSigningKey(t *testing.T) {
 				t.Fatalf("signingKey = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// withdrawTestKey makes the IdP publish a single unrelated key: testKeyID is
+// withdrawn without the IdP ever issuing a token that fails to verify.
+func (e *oidcTestEnv) withdrawTestKey(t *testing.T) {
+	t.Helper()
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	e.serveKeys(map[string]*rsa.PublicKey{"replacement-key": &other.PublicKey})
+}
+
+func TestOIDC_WithdrawnKeyStopsVerifyingAfterMaxAge(t *testing.T) {
+	env := newOIDCTestEnv(t)
+	clock := env.useFakeClock()
+	token := env.signRS256(t, env.baseClaims())
+	env.withdrawTestKey(t)
+	before := env.jwksHits.Load()
+
+	// Inside the maximum age the cached key is still trusted, with no fetch.
+	clock.Advance(jwksMaxAge - time.Second)
+	env.mustAuthenticate(t, token)
+	if got := env.jwksHits.Load() - before; got != 0 {
+		t.Fatalf("fetches inside the maximum age = %d, want 0", got)
+	}
+
+	// Past it the set is refreshed first, and the withdrawn key is gone. No token
+	// failed to verify in between.
+	clock.Advance(2 * time.Second)
+	if _, err := env.authenticate(t, token); err == nil {
+		t.Fatal("token signed by a withdrawn key verified after the maximum age")
+	}
+	if got := env.jwksHits.Load() - before; got != 1 {
+		t.Fatalf("fetches after the maximum age = %d, want 1", got)
+	}
+}
+
+func TestOIDC_UnreachableIdPPastMaxAgeFailsClosed(t *testing.T) {
+	logs := captureLogs(t)
+	env := newOIDCTestEnv(t)
+	clock := env.useFakeClock()
+	token := env.signRS256(t, env.baseClaims())
+	env.serveJWKS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	before := env.jwksHits.Load()
+
+	clock.Advance(jwksMaxAge + time.Second)
+	for i := range 5 {
+		if _, err := env.authenticate(t, token); err == nil {
+			t.Fatalf("request %d: stale keys verified a token while the IdP was down", i)
+		}
+	}
+	// One failed attempt, then the cooldown holds the rest back.
+	if got := env.jwksHits.Load() - before; got != 1 {
+		t.Fatalf("JWKS fetches while the IdP was down = %d, want 1", got)
+	}
+	if got := strings.Count(logs.String(), "oidc.jwks.stale"); got != 1 {
+		t.Fatalf("oidc.jwks.stale logged %d times for 5 requests, want 1:\n%s", got, logs.String())
+	}
+
+	// Once the IdP is back and the cooldown has passed, verification resumes.
+	env.jwksOverride.Store(nil)
+	clock.Advance(jwksMinRefreshInterval)
+	env.mustAuthenticate(t, token)
+	if !strings.Contains(logs.String(), "oidc.jwks.recovered") {
+		t.Fatalf("recovery not logged:\n%s", logs.String())
+	}
+
+	// A second outage is a new transition and is logged again.
+	env.serveJWKS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	clock.Advance(jwksMaxAge + time.Second)
+	if _, err := env.authenticate(t, token); err == nil {
+		t.Fatal("stale keys verified a token during the second outage")
+	}
+	if got := strings.Count(logs.String(), "oidc.jwks.stale"); got != 2 {
+		t.Fatalf("oidc.jwks.stale logged %d times across two outages, want 2", got)
+	}
+}
+
+func TestOIDC_WithinMaxAgeUsesCacheWithoutFetching(t *testing.T) {
+	env := newOIDCTestEnv(t)
+	clock := env.useFakeClock()
+	clock.Advance(jwksMaxAge - time.Second)
+	before := env.jwksHits.Load()
+
+	for range 10 {
+		env.mustAuthenticate(t, env.signRS256(t, env.baseClaims()))
+	}
+	if got := env.jwksHits.Load() - before; got != 0 {
+		t.Fatalf("valid tokens inside the maximum age caused %d JWKS fetches, want 0", got)
+	}
+}
+
+func TestOIDC_ConcurrentVerificationsAtExpiryShareOneFetch(t *testing.T) {
+	env := newOIDCTestEnv(t)
+	clock := env.useFakeClock()
+	clock.Advance(jwksMaxAge + time.Second)
+
+	release := make(chan struct{})
+	env.serveJWKS(func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
+			Key: &env.priv.PublicKey, KeyID: testKeyID, Algorithm: "RS256", Use: "sig",
+		}}})
+	})
+	before := env.jwksHits.Load()
+
+	token := env.signRS256(t, env.baseClaims())
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if _, err := env.authenticate(t, token); err != nil {
+				t.Errorf("authenticate: %v", err)
+			}
+		})
+	}
+	// Bounded wait: with no refresh at expiry nothing ever reaches the IdP.
+	for deadline := time.Now().Add(2 * time.Second); env.jwksHits.Load()-before == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if got := env.jwksHits.Load() - before; got != 1 {
+		t.Fatalf("20 concurrent verifications at expiry caused %d JWKS fetches, want 1", got)
 	}
 }

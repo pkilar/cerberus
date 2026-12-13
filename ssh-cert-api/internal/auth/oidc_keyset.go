@@ -30,6 +30,12 @@ const (
 	// starts signing with them.
 	jwksMinRefreshInterval = 30 * time.Second
 
+	// jwksMaxAge is how long a fetched key set may be trusted. A key the IdP has
+	// withdrawn must stop verifying within this bound even when no token ever
+	// fails to verify; past it the set is refreshed first, and if that does not
+	// yield a fresh set verification fails closed.
+	jwksMaxAge = 15 * time.Minute
+
 	// jwksMaxResponseBytes caps the JWKS body we are willing to read.
 	jwksMaxResponseBytes = 1 << 20
 )
@@ -41,10 +47,12 @@ const (
 type keySnapshot struct {
 	all   *oidc.StaticKeySet
 	byKid map[string]*oidc.StaticKeySet
+	// fetchedAt is when the IdP returned this key set; jwksMaxAge counts from it.
+	fetchedAt time.Time
 }
 
-func newKeySnapshot(keys []jose.JSONWebKey) *keySnapshot {
-	snap := &keySnapshot{all: &oidc.StaticKeySet{}, byKid: map[string]*oidc.StaticKeySet{}}
+func newKeySnapshot(keys []jose.JSONWebKey, fetchedAt time.Time) *keySnapshot {
+	snap := &keySnapshot{all: &oidc.StaticKeySet{}, byKid: map[string]*oidc.StaticKeySet{}, fetchedAt: fetchedAt}
 	for _, key := range keys {
 		snap.all.PublicKeys = append(snap.all.PublicKeys, key.Key)
 		if key.KeyID == "" {
@@ -79,7 +87,10 @@ func (s *keySnapshot) verify(ctx context.Context, jwt string, algs []jose.Signat
 	return set.VerifySignature(ctx, jwt)
 }
 
-var errJWKSRefreshCooldown = errors.New("jwks refresh attempted too recently")
+var (
+	errJWKSRefreshCooldown = errors.New("jwks refresh attempted too recently")
+	errJWKSStale           = errors.New("cached jwks is older than the maximum age and could not be refreshed")
+)
 
 // jwksKeySet is an oidc.KeySet that verifies signatures against an in-memory set
 // of the issuer's public keys and refetches that set at most once per
@@ -99,6 +110,9 @@ type jwksKeySet struct {
 
 	keys  atomic.Pointer[keySnapshot]
 	group singleflight.Group
+	// stale is set while the cached keys are older than jwksMaxAge and could not
+	// be refreshed, so the transition is logged once rather than per request.
+	stale atomic.Bool
 
 	mu          sync.Mutex // guards lastAttempt
 	lastAttempt time.Time
@@ -128,11 +142,23 @@ func newJWKSKeySet(ctx context.Context, url string, client *http.Client, algs []
 	return k, nil
 }
 
-// VerifySignature implements oidc.KeySet. It tries the current keys first; only
-// when none verifies does it ask for a refresh, which the cooldown usually
-// declines, and then retries once if the key set changed.
+// VerifySignature implements oidc.KeySet. A key set older than jwksMaxAge is
+// refreshed first, and if it is still too old afterwards (the fetch failed or the
+// cooldown declined it) verification fails closed: stale keys are never used.
+// Otherwise it tries the current keys first; only when none verifies does it ask
+// for a refresh, which the cooldown usually declines, and then retries once if
+// the key set changed.
 func (k *jwksKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, error) {
 	current := k.keys.Load()
+	if k.expired(current) {
+		k.refresh(ctx)
+		if current = k.keys.Load(); k.expired(current) {
+			if k.stale.CompareAndSwap(false, true) {
+				slog.Warn("oidc.jwks.stale", "fetched_at", current.fetchedAt, "max_age", jwksMaxAge)
+			}
+			return nil, errJWKSStale
+		}
+	}
 	payload, err := current.verify(ctx, jwt, k.jwsAlgs)
 	if err == nil {
 		return payload, nil
@@ -142,6 +168,18 @@ func (k *jwksKeySet) VerifySignature(ctx context.Context, jwt string) ([]byte, e
 		return next.verify(ctx, jwt, k.jwsAlgs)
 	}
 	return nil, err
+}
+
+// expired reports whether snap is older than jwksMaxAge.
+func (k *jwksKeySet) expired(snap *keySnapshot) bool {
+	return k.currentTime().Sub(snap.fetchedAt) > jwksMaxAge
+}
+
+// currentTime reads the clock under the lock that guards its test seam.
+func (k *jwksKeySet) currentTime() time.Time {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.now()
 }
 
 // refresh refetches the key set unless a fetch was attempted within minInterval.
@@ -167,6 +205,9 @@ func (k *jwksKeySet) refresh(ctx context.Context) {
 		}
 		k.keys.Store(keys)
 		slog.Info("oidc.jwks.refreshed")
+		if k.stale.CompareAndSwap(true, false) {
+			slog.Info("oidc.jwks.recovered")
+		}
 		return nil, nil
 	})
 	select {
@@ -223,7 +264,7 @@ func (k *jwksKeySet) fetch(ctx context.Context) (*keySnapshot, error) {
 	if len(usable) == 0 {
 		return nil, errors.New("no usable signing keys in response")
 	}
-	return newKeySnapshot(usable), nil
+	return newKeySnapshot(usable, k.currentTime()), nil
 }
 
 // signingKey reports whether jwk may be used to verify tokens under
