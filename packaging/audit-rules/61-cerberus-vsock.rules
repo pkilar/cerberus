@@ -34,6 +34,12 @@
 # it fails to load on some architecture, delete just this line -- the other two
 # rules are independent of it.
 #
+# The arch=b32 rules matter on x86-64 beyond socketcall: the eBPF tracepoint
+# detector does not see ANY ia32-compat syscall there (kernel header
+# arch/x86/include/asm/ftrace.h, ARCH_TRACE_IGNORE_COMPAT_SYSCALLS), so for a
+# 32-bit process's direct connect these two b32 rules are the only detective
+# coverage short of the LSM gate (docs/vsock-connect-detection.md section 7.1).
+#
 # After editing rule files, reload with: augenrules --load (or
 # `service auditd restart` on distros without augenrules). Verify with:
 #   auditctl -l | grep cerberus_vsock_watch

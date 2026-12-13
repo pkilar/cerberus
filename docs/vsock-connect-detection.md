@@ -607,7 +607,7 @@ re-deriving policy inside the PCR0-measured image) — a materially larger proje
 
 The `syscalls:sys_enter_connect` probe and the auditd rule watch the *syscall entry*, not the point where the
 kernel acts on the address. That leaves three documented gaps, all of which are closed by running the §4.6 LSM
-gate (at minimum `--lsm-monitor`, which logs and never denies):
+gate (at minimum `--lsm-monitor`, which logs and never denies; its `socket_connect` hook runs for every syscall ABI):
 
 - **Address read before the kernel copies it (TOCTOU).** The probe reads the `sockaddr` out of the caller's
   memory at `sys_enter`; the kernel copies it later (`move_addr_to_kernel`). A second thread can rewrite the
@@ -622,11 +622,20 @@ gate (at minimum `--lsm-monitor`, which logs and never denies):
 - **`io_uring` `IORING_OP_CONNECT` never reaches `sys_enter_connect`.** The connect is issued from the ring's
   worker/submit path (`io_connect` in `io_uring/net.c`), so neither the tracepoint nor an auditd rule on
   `connect` fires for it.
-- **32-bit `socketcall(2)`.** A 32-bit process using the `socketcall` multiplexer issues syscall 102, not
-  `connect`; the tracepoint is attached to `sys_enter_connect` only and does not hook it. The auditd rules file
-  (`packaging/audit-rules/61-cerberus-vsock.rules`) now carries an `arch=b32 -S socketcall` rule for this; the
-  correlator needs no change (it pairs by record id and never keys on the syscall number). The eBPF tracepoint
-  remains blind to it.
+- **32-bit processes on x86-64 (`connect` and `socketcall(2)` alike).** On x86-64 the kernel's per-syscall tracing
+  is built to skip ia32-compat syscalls altogether. The kernel header `arch/x86/include/asm/ftrace.h` defines
+  `ARCH_TRACE_IGNORE_COMPAT_SYSCALLS` (under `CONFIG_FTRACE_SYSCALLS && CONFIG_IA32_EMULATION`), with the comment:
+  "Because ia32 syscalls do not map to x86_64 syscall numbers this screws up the trace output when tracing a ia32
+  task. Instead of reporting bogus syscalls, just do not trace them. If the user really wants these, then they
+  should use the raw syscall tracepoints with filtering." So a 32-bit process's direct `connect()` is
+  invisible to the `sys_enter_connect` tracepoint, not only its `socketcall(2)` multiplexer calls (syscall 102,
+  which dispatch to the same `__sys_connect()`). What was checked: that header
+  text, on kernel 7.3.8 with `CONFIG_FTRACE_SYSCALLS=y` and `CONFIG_IA32_EMULATION=y`; the code that consults the
+  macro (`kernel/trace/trace_syscalls.c`) was not available to read, and no 32-bit binary was run against the
+  probe. The auditd rules file (`packaging/audit-rules/61-cerberus-vsock.rules`) carries `arch=b32 -S connect` and
+  `arch=b32 -S socketcall` rules, which cover both forms; the correlator needs no change (it pairs by record id and
+  never keys on the syscall number). The eBPF tracepoint remains blind to both. The x32 ABI was not analysed:
+  check `CONFIG_X86_X32_ABI` in the kernel config.
 
 The LSM gate does not share these gaps. Its hook, `security_socket_connect()`, is called from
 `connect_socket()` (formerly inlined in `__sys_connect_file()`) in `net/socket.c`, which every path funnels
