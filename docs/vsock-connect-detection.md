@@ -5,7 +5,7 @@
 > exactly as originally designed (`validateLSMFlags` in `cmd/cerberus-vsock-watch/main.go` refuses `--lsm-enforce`
 > without `--lsm-monitor`; monitor-first is a rollout habit, not a workaround for a bug). The gate's cgroup check
 > is pinned against a dedicated, stable systemd slice (`cerberus-api.slice` by default, `--api-slice` to
-> override) resolved ONCE at `cerberus-vsock-watch` startup — not polled against `ssh-cert-api`'s own leaf
+> override) resolved at `cerberus-vsock-watch` startup (and re-resolved only if the slice itself is recreated) — not polled against `ssh-cert-api`'s own leaf
 > cgroup, which systemd destroys and recreates on every restart. See §4.6 for why that makes the check
 > structurally race-free rather than just a smaller polling window. Companion to `docs/THREAT-MODEL.md`
 > (`SIGN-1`).
@@ -39,8 +39,9 @@
 > systemd destroys and recreates on every restart) to reliably win that race. `--lsm-enforce` was disabled at the
 > code level while (4) was unresolved (see git history around commit `d64457e`). It is fixed now, structurally
 > rather than by tuning the poll interval: the gate checks the connecting process's cgroup ANCESTRY against a
-> dedicated, stable systemd slice instead of the leaf cgroup, resolved ONCE at startup rather than on a recurring
-> poll — there is nothing left to poll for, since the slice's cgroup never changes across a restart. See §4.6 for
+> dedicated, stable systemd slice instead of the leaf cgroup, resolved at startup rather than raced against each
+> restart — the slice's cgroup never changes across a service restart (it is re-resolved only if the slice itself
+> is removed and recreated, §4.6). See §4.6 for
 > the full mechanism, the `--api-slice` flag, and the restored monitor-first gating. `--lsm-monitor` alone was
 > never affected by any of this and remains fully supported.
 
@@ -428,7 +429,7 @@ path could previously only alert on after the fact.
 - **Fail-open bootstrap is structural, not a convention**: the maps are zero-initialized by the kernel, so
   before `LSMGuard` ever publishes a policy, `populated=0` and every connect is allowed — there is no window
   where an unconfigured gate denies everything.
-- **The cgroup pin is resolved ONCE, at `cerberus-vsock-watch` startup** (`LSMGuard.Run`'s
+- **The cgroup pin is resolved at `cerberus-vsock-watch` startup** (`LSMGuard.Run`'s
   `resolveAPISliceCgroup`), against a dedicated systemd slice — never against `ssh-cert-api`'s own leaf cgroup,
   which systemd destroys and recreates on every restart. `sliceCgroupPath` (`vsockwatch/ebpf/cgroup_slice.go`)
   computes the slice's on-disk cgroupfs path and its ancestor level (the slice's own fixed depth from the
@@ -442,9 +443,22 @@ path could previously only alert on after the fact.
   up — this bounds only the first-ever-boot ordering edge case (`cerberus-vsock-watch` starting before systemd
   has ever instantiated the slice), a materially easier problem than the restart race this whole redesign
   exists to close, since after the first successful resolution the slice's cgroup persists across every
-  subsequent `cerberus-api.service` restart untouched. `--lsm-poll-interval` (default 250ms) now governs only
-  the `--lsm-enforce-state-file` runtime-toggle check (`LSMGuard.pollLoop`) — the cgroup pin itself is no longer
-  on any recurring timer, since there is nothing about it left to poll for.
+  subsequent `cerberus-api.service` restart untouched.
+- **The pin is refreshed if the slice itself is recreated** (`LSMGuard.refreshPin`, on every `pollLoop` tick —
+  `--lsm-poll-interval`, default 250ms — alongside the `--lsm-enforce-state-file` toggle check). Each tick costs
+  one `stat` of the slice path, compared with the pinned id. This is not the retired leaf-cgroup polling: that
+  value changed on every service restart and could never be read in time, whereas the slice's id changes only if
+  the slice directory is removed and recreated (stopping and starting `cerberus-api.slice`, a manual `rmdir`), and nothing in the connect path waits on the refresh. When
+  the id differs, one non-blocking attempt re-resolves id **and** ancestor level (`resolveAPISliceOnce`, the
+  startup resolver without its retry loop), publishes them through the same write-the-inactive-slot-then-flip
+  path as the seed (the two slots alternate), updates the pin, logs `vsockwatch.lsm.pin.refreshed` (Warn, old and
+  new id) and ships a `lsm_pin_refreshed` alert (`warning`) so a recreation is never silent; `lsm_mode` is never
+  touched. If the slice directory is missing the old pin is kept — everything is denied, fail closed — and
+  `vsockwatch.lsm.pin.unresolvable` (Warn) is logged once per transition. A stale pin therefore lasts at most one
+  poll interval after the recreation (in enforce mode the real API's connects are denied for that window, and
+  `maybeBlock` still refuses to kill on a stale pin). The mechanism needs no change to the BPF object: the policy
+  slot already carries id, level and the populated flag. It is verified by unit tests with a fake map writer
+  only; behaviour against a live recreated slice needs a Nitro host.
 - **The dedicated slice is named via `--api-slice`** (default: derived from `--unit` by `deriveAPISlice` —
   strip a trailing `.service` and append `.slice`, e.g. `cerberus-api.service` → `cerberus-api.slice`). It MUST
   contain ONLY `cerberus-api.service` — sharing it with any other unit would weaken the ancestry check back
@@ -497,10 +511,10 @@ needed an architectural change, not a tunable.
 either (both were considered) — the underlying flaw was polling a value that changes on every restart at all
 (`ssh-cert-api`'s own leaf cgroup). The fix instead compares against a value that NEVER changes across a
 restart: a dedicated, stable systemd slice (`cerberus-api.slice`, exclusive to `cerberus-api.service` — see
-`packaging/*/cerberus-api.service`'s `Slice=` directive) whose cgroup is resolved ONCE, at
-`cerberus-vsock-watch` startup (`resolveAPISliceCgroup`), not refreshed on any timer. There is nothing left to
-poll for, and therefore no race window at all — see the Mechanism bullets above for exactly how the
-ancestor-cgroup check and the one-time resolution work. This is why it's accurate to describe the fix as
+`packaging/*/cerberus-api.service`'s `Slice=` directive) whose cgroup is resolved at
+`cerberus-vsock-watch` startup (`resolveAPISliceCgroup`), not raced against each restart. There is nothing
+per-restart left to poll for, and therefore no restart race window at all — see the Mechanism bullets above for
+exactly how the ancestor-cgroup check and the resolution work. This is why it's accurate to describe the fix as
 structurally race-free rather than merely a smaller window: the old design's flaw was inherent to polling a
 value that could change again after every read; the new design compares against a value that provably doesn't
 change across a restart.

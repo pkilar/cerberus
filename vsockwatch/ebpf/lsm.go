@@ -28,12 +28,14 @@ import (
 var lsmProgramObject []byte
 
 // defaultLSMPollInterval is used when LSMGuard.PollInterval is zero. It
-// governs only how often the --lsm-enforce-state-file runtime toggle is
-// checked -- the cgroup pin is no longer polled at all (see Run's
-// resolveAPISliceCgroup, called once at startup) after a real-hardware test
-// found polling the leaf cgroup structurally unable to win the race against
-// ssh-cert-api's near-instant post-restart enclave dial. See
-// docs/vsock-connect-detection.md §4.6 for that history.
+// governs how often the --lsm-enforce-state-file runtime toggle is checked and
+// how often the slice pin is compared with the slice's current cgroup id
+// (refreshPin: one stat per tick). The pin is resolved by waiting on nothing:
+// it is the slice's id, which is stable across cerberus-api.service restarts,
+// not the service's leaf cgroup -- a real-hardware test found polling the
+// leaf structurally unable to win the race against ssh-cert-api's near-instant
+// post-restart enclave dial. See docs/vsock-connect-detection.md §4.6 for that
+// history.
 const defaultLSMPollInterval = 250 * time.Millisecond
 
 // apiSliceResolveAttempts and apiSliceResolveInterval bound how long
@@ -54,9 +56,11 @@ var (
 	apiSliceResolveInterval = 250 * time.Millisecond
 )
 
-// resolveAPISliceCgroup resolves apiSlice's cgroup ID and ancestor level
-// ONCE. LSMGuard.Run calls this a single time at startup, never on a
-// recurring timer -- there is nothing to poll for, since the slice's cgroup
+// resolveAPISliceCgroup resolves apiSlice's cgroup ID and ancestor level,
+// retrying while the slice does not exist yet. LSMGuard.Run calls this once at
+// startup to seed the policy pin; afterwards pollLoop only re-resolves (one
+// attempt, resolveAPISliceOnce) when the slice's id is seen to have changed,
+// which happens only if the slice itself is removed and recreated -- the slice
 // does not change across cerberus-api.service's own restarts.
 func resolveAPISliceCgroup(ctx context.Context, cgroupRoot, apiSlice string) (cgroupID uint64, level uint32, err error) {
 	path, level, err := vsockwatch.SliceCgroupPath(cgroupRoot, apiSlice)
@@ -81,6 +85,22 @@ func resolveAPISliceCgroup(ctx context.Context, cgroupRoot, apiSlice string) (cg
 	}
 	return 0, 0, fmt.Errorf("vsockwatch/ebpf: resolving %s cgroup at %s after %d attempts: %w",
 		apiSlice, path, apiSliceResolveAttempts, lastErr)
+}
+
+// resolveAPISliceOnce is resolveAPISliceCgroup with a single attempt and no
+// waiting: the poll loop must never stall the enforce toggle for the startup
+// resolver's retry budget (up to apiSliceResolveAttempts x
+// apiSliceResolveInterval).
+func resolveAPISliceOnce(cgroupRoot, apiSlice string) (cgroupID uint64, level uint32, err error) {
+	path, level, err := vsockwatch.SliceCgroupPath(cgroupRoot, apiSlice)
+	if err != nil {
+		return 0, 0, err
+	}
+	cg, err := vsockwatch.StatCgroupID(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("vsockwatch/ebpf: resolving %s cgroup at %s: %w", apiSlice, path, err)
+	}
+	return cg, level, nil
 }
 
 // seedInitialPolicySlot is the slot seedInitialPolicy always writes into --
@@ -124,11 +144,12 @@ func seedInitialPolicy(pw policyMapWriter, cgroupID uint64, level uint32) error 
 //     ssh-cert-api's cgroup — including a compromised ssh-cert-api itself —
 //     still passes. This does not close docs/THREAT-MODEL.md's SIGN-1.
 //   - Enforce checks the connecting process's cgroup ANCESTRY against a
-//     one-time-resolved, stable slice cgroup (see cgroup_slice.go and
-//     resolveAPISliceCgroup below) -- not ssh-cert-api's own leaf cgroup,
-//     which systemd destroys and recreates on every restart. This is what
-//     makes the check structurally race-free: there is nothing to poll for,
-//     since the compared-against value never changes across a restart. An
+//     stable slice cgroup (see cgroup_slice.go and resolveAPISliceCgroup
+//     below) -- not ssh-cert-api's own leaf cgroup, which systemd destroys and
+//     recreates on every restart. This is what makes the check structurally
+//     race-free across service restarts: the compared-against value never
+//     changes across one. Only removing and recreating the slice itself
+//     changes it; pollLoop notices that and republishes the pin (refreshPin). An
 //     earlier, leaf-cgroup-polling version of this check denied the
 //     legitimate, freshly-restarted ssh-cert-api on effectively every
 //     restart -- see docs/vsock-connect-detection.md §4.6's history.
@@ -163,10 +184,11 @@ type LSMGuard struct {
 	// is attached, its policy is seeded and lsm_mode is written, and "off"
 	// whenever Run returns. nil is a no-op.
 	PublishMode func(mode string)
-	// PollInterval controls how often EnforceStatePath is re-checked.
-	// Defaults to defaultLSMPollInterval if zero. The cgroup pin itself is
-	// resolved once in Run (see resolveAPISliceCgroup), not on this
-	// interval -- there is nothing left to poll for.
+	// PollInterval controls how often EnforceStatePath is re-checked and the
+	// slice pin is compared with the slice's current cgroup id (refreshPin).
+	// Defaults to defaultLSMPollInterval if zero. The pin is resolved with
+	// retries once in Run (resolveAPISliceCgroup); the tick re-resolves it
+	// only when the slice's id has changed, i.e. the slice was recreated.
 	PollInterval time.Duration
 	// EnforceStatePath, if non-empty, is polled every PollInterval: its
 	// content ("true"/"false", whitespace-trimmed) overrides the current
@@ -187,17 +209,108 @@ type LSMGuard struct {
 	// correctness bug.
 	enforceActive atomic.Bool
 
-	// pinnedCgroup is the slice cgroup ID Run seeded into the kernel policy:
-	// the id every in-kernel mismatch was decided against.
+	// pinnedCgroup is the slice cgroup ID currently published in the kernel
+	// policy: the id every in-kernel mismatch is decided against. Run seeds it;
+	// refreshPin updates it when the slice is recreated.
 	pinnedCgroup atomic.Uint64
 	// sliceCgroupID re-resolves the API slice's cgroup ID right now. Run sets
 	// it; tests inject it.
 	sliceCgroupID func() (uint64, error)
+	// resolveSlice re-resolves the API slice's cgroup ID and ancestor level
+	// with a single non-blocking attempt. Run sets it; tests inject it.
+	resolveSlice func() (uint64, uint32, error)
+}
+
+// pinWatch is pollLoop's private state for keeping the kernel policy's slice
+// pin current: which lsm_policy slot is live, and whether the last tick's
+// failure was already logged (so a persistent failure logs once per transition,
+// not once per poll).
+type pinWatch struct {
+	activeSlot   uint32
+	unresolvable bool
+	failing      bool
+}
+
+// refreshPin keeps the kernel policy's slice pin current. It compares the slice
+// path's CURRENT cgroup id with the pinned one: the slice persists across every
+// cerberus-api.service restart (that is what makes the pin race-free), so the
+// id changes only if the slice itself was removed and recreated -- after which
+// the stale pin denies every process, the real API included, in enforce mode.
+//
+//   - Unchanged: nothing to do (the common tick: one stat).
+//   - Unresolvable (the slice directory is missing): keep the old pin, which
+//     fails closed (everything is denied), and log once per transition.
+//   - Changed: re-resolve the id and ancestor level with one non-blocking
+//     attempt, publish them through the same write-the-inactive-slot-then-flip
+//     path every other mutation uses, update the pin, and ship an alert so a
+//     slice recreation is never silent. lsm_mode is never touched.
+//
+// It is a no-op when the guard has no resolver (a test that only exercises the
+// enforce toggle).
+func (g *LSMGuard) refreshPin(ctx context.Context, pw policyMapWriter, st *pinWatch) {
+	if g.sliceCgroupID == nil || g.resolveSlice == nil {
+		return
+	}
+	pinned := g.pinnedCgroup.Load()
+
+	current, err := g.sliceCgroupID()
+	if err != nil {
+		if !st.unresolvable {
+			st.unresolvable = true
+			slog.Warn("vsockwatch.lsm.pin.unresolvable", "pinned_cgroup_id", pinned, "error", err)
+		}
+		return
+	}
+	st.unresolvable = false
+	if current == pinned {
+		st.failing = false
+		return
+	}
+
+	// logFailure logs a refresh failure once per transition: the same failure
+	// repeats on every poll tick until the cause clears.
+	logFailure := func(msg string, err error) {
+		if !st.failing {
+			st.failing = true
+			slog.Error(msg, "pinned_cgroup_id", pinned, "current_cgroup_id", current, "error", err)
+		}
+	}
+
+	newID, level, err := g.resolveSlice()
+	if err != nil {
+		logFailure("vsockwatch.lsm.pin.refresh_failed", err)
+		return
+	}
+	if newID == pinned {
+		return // went back to the pinned id between the two resolutions
+	}
+	// The inactive slot, then the flip: never the live slot (a torn write
+	// against the in-kernel reader). The pin and the live-slot index move only
+	// after the corresponding write succeeded, so a failure here retries whole
+	// on the next tick and the kernel keeps the old (fail-closed) policy.
+	inactive := 1 - st.activeSlot
+	if err := pw.putPolicySlot(inactive, newID, level, true); err != nil {
+		logFailure("vsockwatch.lsm.pin.publish_failed", err)
+		return
+	}
+	if err := pw.putActiveSlot(inactive); err != nil {
+		logFailure("vsockwatch.lsm.pin.publish_failed", err)
+		return
+	}
+	st.activeSlot = inactive
+	st.failing = false
+	g.pinnedCgroup.Store(newID)
+	slog.Warn("vsockwatch.lsm.pin.refreshed", "old_cgroup_id", pinned, "new_cgroup_id", newID, "ancestor_level", level)
+	if g.Shipper != nil {
+		if err := g.Shipper.Ship(ctx, vsockwatch.NewLSMPinRefreshedAlert(pinned, newID)); err != nil {
+			slog.Error("vsockwatch.lsm.ship.failed", "kind", vsockwatch.KindLSMPinRefreshed, "error", err)
+		}
+	}
 }
 
 // Run loads and attaches the LSM program, seeds its policy maps (resolving
-// the API slice's cgroup pin once via resolveAPISliceCgroup), starts the
-// enforce-toggle poll loop, then blocks reading ring buffer events until ctx
+// the API slice's cgroup pin via resolveAPISliceCgroup), starts the poll loop
+// (enforce toggle and slice-pin refresh), then blocks reading ring buffer events until ctx
 // is canceled or an unrecoverable error occurs. Load/attach
 // failures (missing CONFIG_BPF_LSM / inactive "bpf" LSM, insufficient
 // privilege, or a verifier/BTF-attach rejection — see vsock_lsm.c's header
@@ -295,9 +408,10 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 	}
 	g.enforceActive.Store(g.Enforce)
 
-	// Resolve the dedicated API slice's cgroup ID and ancestor level ONCE --
-	// see resolveAPISliceCgroup's doc comment for why this eliminates the
-	// restart race entirely rather than narrowing it. A failure here (the
+	// Resolve the dedicated API slice's cgroup ID and ancestor level -- see
+	// resolveAPISliceCgroup's doc comment for why this eliminates the
+	// restart race entirely rather than narrowing it (pollLoop's refreshPin
+	// re-resolves only if the slice itself is later recreated). A failure here (the
 	// slice never appears within apiSliceResolveAttempts tries) is returned
 	// like any other LSM attach failure -- the caller in
 	// cmd/cerberus-vsock-watch/main.go's lsmEnforceFatal treats that the
@@ -320,6 +434,11 @@ func (g *LSMGuard) Run(ctx context.Context, onReady func()) error {
 	}
 	g.pinnedCgroup.Store(cg)
 	g.publish(modeWord(g.Enforce))
+	if g.resolveSlice == nil {
+		g.resolveSlice = func() (uint64, uint32, error) {
+			return resolveAPISliceOnce(g.Allowlist.CgroupRoot, g.APISlice)
+		}
+	}
 	if g.sliceCgroupID == nil {
 		slicePath, _, perr := vsockwatch.SliceCgroupPath(g.Allowlist.CgroupRoot, g.APISlice)
 		if perr != nil {
@@ -437,9 +556,10 @@ func (g *LSMGuard) consume(ctx context.Context, reader ringReader, pw policyMapW
 //     the pin is off, and killing it is a signing outage (see
 //     Verdict.Blockworthy);
 //   - the slice's cgroup id is re-resolved NOW and must still equal the pinned
-//     one. If the slice was recreated since startup (systemctl stop/start of
-//     the slice, a manual cgroup rmdir) the pin is stale, every process
-//     including the real API mismatches, and the "mismatch" proves nothing;
+//     one. If the slice was recreated since the last refresh (systemctl
+//     stop/start of the slice, a manual cgroup rmdir) the pin is stale for up
+//     to one poll interval, every process including the real API mismatches,
+//     and the "mismatch" proves nothing;
 //   - the event's own reported ancestor id must differ from that fresh id: a
 //     process already inside the current slice is not an intruder.
 //
@@ -478,12 +598,15 @@ func (g *LSMGuard) maybeBlock(ctx context.Context, ev vsockwatch.Event, cls vsoc
 	}
 }
 
-// pollLoop checks EnforceStatePath for a runtime toggle every interval,
-// until ctx is done. The cgroup pin itself is resolved once in Run, not
-// refreshed here -- see Run's resolveAPISliceCgroup call and
-// docs/vsock-connect-detection.md §4.6 for why polling the pin was the
-// actual, structurally unwinnable bug this design closes.
+// pollLoop checks EnforceStatePath for a runtime toggle, and the slice pin for
+// staleness, every interval until ctx is done. The pin is NOT polled the way the
+// retired leaf-cgroup design did (that value changed on every service restart
+// and could never be read in time): the slice's id is stable across restarts,
+// so the per-tick check (refreshPin) is a single stat that finds nothing to do
+// unless the slice itself was recreated. See docs/vsock-connect-detection.md
+// §4.6.
 func (g *LSMGuard) pollLoop(ctx context.Context, pw policyMapWriter, interval time.Duration) {
+	pin := &pinWatch{activeSlot: seedInitialPolicySlot}
 	lastMode := uint32(0)
 	if g.Enforce {
 		lastMode = 1
@@ -497,6 +620,8 @@ func (g *LSMGuard) pollLoop(ctx context.Context, pw policyMapWriter, interval ti
 			return
 		case <-ticker.C:
 		}
+
+		g.refreshPin(ctx, pw, pin)
 
 		if enforce, ok := readEnforceOverride(g.EnforceStatePath); ok {
 			mode := uint32(0)

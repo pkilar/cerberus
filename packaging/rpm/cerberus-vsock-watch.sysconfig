@@ -91,6 +91,7 @@ CERBERUS_VSOCK_WATCH_TAMPER_CHECK_INTERVAL=30s
 # (cerberus-api then always warns).
 # CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE=/run/cerberus-vsock-watch/lsm-status
 #
-# How often the LSM gate's LSM_ENFORCE_STATE_FILE runtime toggle is
-# re-checked (the cgroup pin is resolved once at startup, not polled):
+# How often the LSM gate re-checks its LSM_ENFORCE_STATE_FILE runtime toggle
+# and compares its cgroup pin with the API slice's current id (the pin is
+# republished only if the slice itself was removed and recreated):
 # CERBERUS_VSOCK_WATCH_LSM_POLL_INTERVAL=250ms

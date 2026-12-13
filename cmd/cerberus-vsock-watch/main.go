@@ -154,7 +154,7 @@ func run() int {
 	lsmAPISlice := flag.String("api-slice", envDefault("CERBERUS_VSOCK_WATCH_API_SLICE", ""), "the dedicated systemd slice unit containing ONLY cerberus-api.service (e.g. \"cerberus-api.slice\") — required when --lsm-enforce is set; sharing this slice with any other service weakens the LSM gate's identity check, see docs/vsock-connect-detection.md §4.6. Defaults to <unit base name>.slice derived from --unit if not set")
 	lsmEnforceStateFile := flag.String("lsm-enforce-state-file", envDefault("CERBERUS_VSOCK_WATCH_LSM_ENFORCE_STATE_FILE", "/run/cerberus-vsock-watch/lsm-enforce"), `runtime toggle for the LSM gate's enforce mode: contents ("true"/"false") are polled every --lsm-poll-interval and override --lsm-enforce without a restart; missing/malformed content leaves the mode unchanged`)
 	lsmStatusFile := flag.String("lsm-status-file", envDefault("CERBERUS_VSOCK_WATCH_LSM_STATUS_FILE", constants.VsockWatchLSMStatusFile), "file the LSM gate's effective mode (enforce|monitor|off) is published to, so cerberus-api can warn while the gate is not enforcing; empty disables publishing")
-	lsmPollInterval := flag.Duration("lsm-poll-interval", env.Duration("CERBERUS_VSOCK_WATCH_LSM_POLL_INTERVAL", 250*time.Millisecond), "how often the LSM gate's --lsm-enforce-state-file runtime toggle is re-checked (the cgroup pin is resolved once at startup, not polled)")
+	lsmPollInterval := flag.Duration("lsm-poll-interval", env.Duration("CERBERUS_VSOCK_WATCH_LSM_POLL_INTERVAL", 250*time.Millisecond), "how often the LSM gate re-checks its --lsm-enforce-state-file runtime toggle and compares its slice pin with the slice's current cgroup id (one stat per tick; republished only if the slice was recreated)")
 	showVersion := flag.Bool("V", false, "print version and exit")
 	flag.Parse()
 
@@ -514,7 +514,7 @@ func run() int {
 // This used to unconditionally refuse --lsm-enforce regardless of
 // --lsm-monitor, because the cgroup pin was fundamentally unable to win its
 // restart race no matter what an operator did. That's fixed now (the pin is
-// resolved once against a stable ancestor slice, not polled against
+// resolved against a stable ancestor slice, not polled against
 // ssh-cert-api's own ever-recreated leaf cgroup -- see
 // docs/vsock-connect-detection.md §4.6's history) -- monitor-first is
 // restored as a cheap operational habit, not a workaround for a structural

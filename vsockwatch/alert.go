@@ -40,6 +40,11 @@ const (
 	// active," which is a materially different and higher-stakes condition
 	// than either — see cmd/cerberus-vsock-watch/main.go's wiring.
 	KindLSMEnforcementDown Kind = "lsm_enforcement_down"
+	// KindLSMPinRefreshed fires when the LSM gate noticed that its dedicated
+	// API slice was removed and recreated (a new cgroup id) and republished the
+	// in-kernel pin. Between the recreation and the refresh the gate denied
+	// every enclave connect in enforce mode, so this is never silent.
+	KindLSMPinRefreshed Kind = "lsm_pin_refreshed"
 )
 
 // Alert is the structured payload shipped on every alert-worthy Event or
@@ -162,6 +167,21 @@ func NewLSMEnforcementDownAlert(reason string) Alert {
 		Severity: "critical",
 		Kind:     KindLSMEnforcementDown,
 		Reason:   reason,
+	}
+}
+
+// NewLSMPinRefreshedAlert builds a KindLSMPinRefreshed alert: the API slice's
+// cgroup id changed from oldID to newID and the gate's pin was republished.
+// Warning, not critical: it is an operator-visible state change (the slice was
+// recreated), not by itself evidence of an intruder.
+func NewLSMPinRefreshedAlert(oldID, newID uint64) Alert {
+	return Alert{
+		Time:     time.Now(),
+		Severity: "warning",
+		Kind:     KindLSMPinRefreshed,
+		Reason: fmt.Sprintf("the LSM gate's API slice was recreated: cgroup id %d -> %d; pin republished "+
+			"(enclave connects from the API were denied in enforce mode until now)", oldID, newID),
+		CgroupID: newID,
 	}
 }
 
