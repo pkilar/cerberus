@@ -754,6 +754,52 @@ func TestAuthorize_StripRealmUnlistedRealmKeepsFullForm(t *testing.T) {
 	}
 }
 
+// TestAuthorize_StripRealmKeepsAtInUsername verifies that a username which
+// itself contains '@' is not reduced to its text before the last '@' when the
+// realm is stripped: bob@PARTNER.COM@DEV.EXAMPLE.COM must not collapse onto a
+// member entry written for the PARTNER.COM realm, and must match only its
+// fully-qualified member entry. A plain name in the same stripped realm still
+// matches its bare member.
+func TestAuthorize_StripRealmKeepsAtInUsername(t *testing.T) {
+	t.Parallel()
+	const crafted = "bob@PARTNER.COM@DEV.EXAMPLE.COM"
+
+	partner := stripRealmConfig([]string{"bob@PARTNER.COM", "alice"}, []string{"DEV.EXAMPLE.COM"})
+	a, err := NewCasbinAuthorizer(partner, nil)
+	if err != nil {
+		t.Fatalf("NewCasbinAuthorizer: %v", err)
+	}
+	result, err := a.Authorize(t.Context(), crafted, []string{"root"})
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if result.Allowed {
+		t.Errorf("%q matched group %q, granted %v: want denied, the realm of a name that still contains '@' must not be stripped",
+			crafted, result.GroupName, result.GrantedPrincipals)
+	}
+
+	result, err = a.Authorize(t.Context(), "alice@DEV.EXAMPLE.COM", []string{"root"})
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if !result.Allowed || result.GroupName != "engineers" {
+		t.Errorf("alice@DEV.EXAMPLE.COM: allowed=%v group=%q, want allowed in engineers", result.Allowed, result.GroupName)
+	}
+
+	full := stripRealmConfig([]string{crafted}, []string{"DEV.EXAMPLE.COM"})
+	a2, err := NewCasbinAuthorizer(full, nil)
+	if err != nil {
+		t.Fatalf("NewCasbinAuthorizer: %v", err)
+	}
+	result, err = a2.Authorize(t.Context(), crafted, []string{"root"})
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if !result.Allowed || result.GroupName != "engineers" {
+		t.Errorf("%q: allowed=%v group=%q, want allowed through its fully-qualified member entry", crafted, result.Allowed, result.GroupName)
+	}
+}
+
 // TestAuthorize_StripRealmDisabledExactMatch verifies that with no strip_realms
 // configured, a bare member does not match a full user@REALM principal —
 // behavior is byte-for-byte the pre-feature exact match.

@@ -120,6 +120,10 @@ observability_http:
 #     alice@OTHER.COM never collapse onto the same members entry unless you
 #     list BOTH realms (which you should only do if that collision is intended).
 #   - Matching is case-sensitive; Kerberos realms are conventionally uppercase.
+#   - A name that itself contains '@' (for example an e-mail style username) is
+#     NOT stripped: its realm stays attached, so list such a member in full
+#     (name@domain@REALM.COM). Stripping it would let it collide with an entry
+#     written for another realm.
 #   - This affects only static `members:`. LDAP-backed `ldap_groups:` routing
 #     always sees the full uid@REALM string, so directory lookups are unchanged.
 #   - Omit or leave empty to keep the default exact uid@REALM matching.

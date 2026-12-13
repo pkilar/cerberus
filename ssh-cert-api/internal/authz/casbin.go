@@ -513,9 +513,13 @@ func realmSet(realms []string) map[string]struct{} {
 // enumerate members by bare short name. Principals in unlisted realms — and
 // principals with no realm — are returned unchanged, so cross-realm identities
 // never collapse onto the same key. The realm is taken as everything after the
-// final '@' (Kerberos short names may themselves be multi-component but do not
-// contain '@'); only this static lookup is affected — the LDAP resolver still
-// receives the full user@REALM string for realm routing.
+// final '@', and it is stripped only when what remains contains no '@' of its
+// own: a username that itself holds an '@' (an OIDC e-mail claim, or a crafted
+// Kerberos name such as bob@PARTNER.COM in realm DEV.EXAMPLE.COM) would
+// otherwise be reduced to text that can equal a member entry written for
+// another realm. Such an identity is looked up by its full form
+// (name@domain@REALM). Only this static lookup is affected — the LDAP resolver
+// still receives the full user@REALM string for realm routing.
 func (ca *CasbinAuthorizer) staticMemberKey(userPrincipal string) string {
 	if len(ca.stripRealms) == 0 {
 		return userPrincipal
@@ -525,7 +529,7 @@ func (ca *CasbinAuthorizer) staticMemberKey(userPrincipal string) string {
 		return userPrincipal
 	}
 	realm := userPrincipal[at+1:]
-	if _, strip := ca.stripRealms[realm]; strip {
+	if _, strip := ca.stripRealms[realm]; strip && !strings.Contains(userPrincipal[:at], "@") {
 		return userPrincipal[:at]
 	}
 	return userPrincipal
