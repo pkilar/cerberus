@@ -329,8 +329,21 @@ is deliberately **not** the same thing as prevention:
   whether the *connecting* process's identity actually mismatches. Treating Indeterminate as block-worthy would
   risk `SIGKILL`-ing the legitimate `ssh-cert-api` process on a transient hiccup — a materially worse outcome
   than the noisy-but-safe alert Indeterminate already produces. (See `Verdict.Blockworthy()` in `event.go`.)
-- PID reuse between observation and the kill is a known, small residual risk (Linux avoids fast PID reuse but
-  doesn't guarantee it), inherent to any PID-based response.
+- A pid is not an identity, and a detector that is behind (§4.2) can hand the blocker an old event whose pid now
+  belongs to an unrelated process. Before signalling, `ProcessKiller.Block` therefore (1) opens a handle on the pid
+  (`os.FindProcess`, which on Linux opens a pidfd and signals with `pidfd_send_signal(2)`, so the signal can only
+  reach the process the handle was opened on), (2) reads that process's start time from `/proc/<pid>/stat` field
+  22 (parsed after the last `)`, since comm may contain spaces and parentheses) plus `btime` from `/proc/stat`
+  (USER_HZ = 100), and (3) refuses, without signalling, if the process started more than 100 ms after the event's
+  time, if the start time cannot be read, or if the event has no time. The auditd path stamps the record's own
+  time; the eBPF paths stamp the time they decode the ring-buffer record. The 100 ms allowance exists because the
+  kernel stamps an audit record from its coarse clock, up to one timer tick behind; every other error runs the
+  safe way (`btime` and the tick count are both rounded down, so the computed start is never later than the real
+  one). Residual risk: on a kernel without pidfd support the standard library falls back to a bare pid, leaving
+  only the start-time check; a pid reused by a process that started within about a second of the event (the
+  allowance plus `btime`'s one-second resolution), or (eBPF) during ring-buffer latency, is not distinguished;
+  and a wall-clock step between the event and the check can make the comparison refuse a kill or, stepping
+  backwards, allow one it should not.
 - Requires `CAP_KILL` (packaged unconditionally in `cerberus-vsock-watch.service`, alongside the other
   capabilities in §4.3) since `cerberus-audit` runs as a different account than the process being killed.
 - Wired independently into both detectors (`AuditWatcher.Blocker`, `ebpf.Watcher.Blocker`) so either one can

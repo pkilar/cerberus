@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	"github.com/pkilar/cerberus/vsockwatch"
 )
@@ -59,6 +60,10 @@ func decodeEvent(raw []byte) (vsockwatch.Event, error) {
 	exe, _ := resolveExe(tgid)
 
 	return vsockwatch.Event{
+		// Decode time: the ring buffer record carries no timestamp. The
+		// reactive kill (ProcessKiller.Block) compares this with the
+		// process's start time, and refuses an event with no time.
+		Time:     time.Now(),
 		PID:      tgid, // the userspace-visible pid; ev.pid in C is the kernel tid, intentionally not surfaced
 		UID:      uid,
 		GID:      gid,
