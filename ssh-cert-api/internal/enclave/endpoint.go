@@ -31,13 +31,26 @@ import (
 // cancel-on-context are unchanged regardless of transport.
 const SignerEndpointEnv = "CERBERUS_SIGNER_ENDPOINT"
 
+// vsockDial is the VSOCK dial, replaceable in tests. It uses vsock.DialContext,
+// so a cancelled or expired context interrupts a connect that is still in
+// progress (vsock.Dial takes no context and blocks until the kernel decides);
+// once connected the context no longer affects the connection.
+var vsockDial = func(ctx context.Context, cid, port uint32) (net.Conn, error) {
+	c, err := vsock.DialContext(ctx, cid, port, nil)
+	if err != nil {
+		// Return an untyped nil: a nil *vsock.Conn boxed into net.Conn is not nil.
+		return nil, err
+	}
+	return c, nil
+}
+
 // dialSigner dials the signer. With SignerEndpointEnv unset it dials the
 // enclave over VSOCK at fallbackCID (the production path); otherwise it honors
 // the configured endpoint.
 func dialSigner(ctx context.Context, fallbackCID uint32) (net.Conn, error) {
 	ep := strings.TrimSpace(os.Getenv(SignerEndpointEnv))
 	if ep == "" {
-		return vsock.Dial(fallbackCID, constants.EnclaveListeningPort, nil)
+		return vsockDial(ctx, fallbackCID, constants.EnclaveListeningPort)
 	}
 
 	scheme, rest, ok := strings.Cut(ep, ":")
@@ -66,7 +79,7 @@ func dialSigner(ctx context.Context, fallbackCID uint32) (net.Conn, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid vsock port in %q: %w", ep, err)
 		}
-		return vsock.Dial(uint32(cid), uint32(p), nil)
+		return vsockDial(ctx, uint32(cid), uint32(p))
 	default:
 		return nil, fmt.Errorf("unsupported %s scheme %q (want tcp, unix, or vsock)", SignerEndpointEnv, scheme)
 	}
