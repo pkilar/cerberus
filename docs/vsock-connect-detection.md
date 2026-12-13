@@ -238,6 +238,11 @@ which the bounded retry above now resolves in the common case without changing t
    replacing the pending one in place, so a flood occupies one slot and cannot fill it. Per-connect kinds
    (`vsock_connect_anomaly`, `vsock_lsm_block`, even for an actual denial) deliberately stay in the ordinary
    queue: a reserved queue that an attacker can fill by connecting would protect nothing.
+   The webhook and heartbeat URLs are validated at startup (`vsockwatch.ValidateAlertURL`): absolute and `https`;
+   `http` is accepted only for `localhost` or a loopback IP literal (127.0.0.0/8, `::1`), and anything else is a
+   startup error naming the flag (never the URL, whose path can be a token). Both HTTP clients follow at most 3
+   redirects and refuse one to a non-`https` URL (a loopback-`http` receiver may only redirect to another
+   loopback-`http` URL), so an alert or heartbeat is never re-sent in cleartext.
 5. *(Phase 2, not in this design):* snapshot `/proc/<pid>/maps`, open FDs, and cmdline on anomaly detection for
    forensics. Adds complexity and its own risk surface; flagged as a follow-up, not required for v1.
 
