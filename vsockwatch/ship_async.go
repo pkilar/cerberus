@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -30,6 +31,12 @@ import (
 // a delivery channel is down for an extended period.
 const defaultShipQueueSize = 256
 
+// defaultPriorityQueueSize is the capacity of the reserved queue for the alerts
+// that must survive an ordinary-queue flood (see Kind.highPriority). It is small
+// because the lane coalesces (priorityLane): it holds one pending alert per
+// distinct reason, and there are only a handful of those.
+const defaultPriorityQueueSize = 64
+
 // shipDrainTimeout bounds how long AsyncShipper.Run spends attempting to
 // flush its queue after ctx is canceled, so shutdown doesn't hang
 // indefinitely on a dead delivery channel. A var (not const) so tests can
@@ -48,6 +55,11 @@ type AsyncShipper struct {
 	// deduplicated. May be nil when no remote channel is configured.
 	inner Shipper
 	queue chan Alert
+	// priority is the reserved lane for high-priority kinds: Run always drains
+	// it before queue, and a full queue never makes a priority alert drop. It
+	// coalesces by reason (see priorityLane), so it cannot be filled at a rate
+	// an attacker drives.
+	priority *priorityLane
 
 	// local, if set, records every alert synchronously inside Ship, before and
 	// independent of the remote queue. It is the always-available copy, so a
@@ -116,7 +128,12 @@ func NewAsyncShipper(inner Shipper, size int, opts ...AsyncOption) *AsyncShipper
 	if size <= 0 {
 		size = defaultShipQueueSize
 	}
-	s := &AsyncShipper{inner: inner, queue: make(chan Alert, size), now: time.Now}
+	s := &AsyncShipper{
+		inner:    inner,
+		queue:    make(chan Alert, size),
+		priority: newPriorityLane(defaultPriorityQueueSize),
+		now:      time.Now,
+	}
 	for _, o := range opts {
 		o(s)
 	}
@@ -158,11 +175,33 @@ func (s *AsyncShipper) enqueue(a Alert) error {
 		}
 		a.SuppressedRepeats = repeats
 	}
+	// High-priority kinds use the reserved queue so a flood of ordinary alerts
+	// that fills s.queue cannot make a tamper or enforcement-down alert drop.
+	// Both enqueues stay non-blocking; each queue drops (and reports) on its own.
+	if a.Kind.highPriority() {
+		if !s.priority.push(a) {
+			return fmt.Errorf("vsockwatch: priority ship queue full (size %d), %s alert dropped", s.priority.size, a.Kind)
+		}
+		return nil
+	}
 	select {
 	case s.queue <- a:
 		return nil
 	default:
 		return fmt.Errorf("vsockwatch: ship queue full (size %d), alert dropped", cap(s.queue))
+	}
+}
+
+// next returns the next queued alert without blocking, reserved queue first.
+func (s *AsyncShipper) next() (Alert, bool) {
+	if a, ok := s.priority.pop(); ok {
+		return a, true
+	}
+	select {
+	case a := <-s.queue:
+		return a, true
+	default:
+		return Alert{}, false
 	}
 }
 
@@ -178,14 +217,33 @@ func (s *AsyncShipper) Run(ctx context.Context) error {
 		defer t.Stop()
 		flushC = t.C
 	}
+	// deliverOne delivers a and reports whether Run must stop because shutdown
+	// interrupted it.
+	deliverOne := func(a Alert) bool {
+		if err := s.deliver(ctx, a); err != nil && ctx.Err() != nil {
+			// Interrupted by shutdown mid-retry (or before the first
+			// attempt): not delivered, so give it the drain's fresh,
+			// bounded context rather than losing it.
+			s.drain(a) //nolint:contextcheck
+			return true
+		}
+		return false
+	}
 	for {
+		// The reserved queue always goes first: a ready priority alert is taken
+		// before any ordinary one, whichever of them the select below would
+		// have picked at random.
+		if a, ok := s.next(); ok {
+			if deliverOne(a) {
+				return ctx.Err()
+			}
+			continue
+		}
 		select {
+		case <-s.priority.wake:
+			// A priority alert arrived: the loop top delivers it.
 		case a := <-s.queue:
-			if err := s.deliver(ctx, a); err != nil && ctx.Err() != nil {
-				// Interrupted by shutdown mid-retry (or before the first
-				// attempt): not delivered, so give it the drain's fresh,
-				// bounded context rather than losing it.
-				s.drain(a) //nolint:contextcheck
+			if deliverOne(a) {
 				return ctx.Err()
 			}
 		case <-flushC:
@@ -227,7 +285,7 @@ func (s *AsyncShipper) deliver(ctx context.Context, a Alert) error {
 }
 
 // drain makes a bounded best-effort delivery attempt for pending and
-// whatever is left in the queue at shutdown, using an independent context
+// whatever is left in the queues (reserved queue first) at shutdown, using an independent context
 // (not the one Run was canceled with) so delivery isn't killed by the same
 // cancellation it's racing — the same pattern main.go's fatalShutdown uses
 // for its own final alert. The whole drain, retries included, is bounded by
@@ -239,20 +297,100 @@ func (s *AsyncShipper) drain(pending ...Alert) {
 		_ = s.deliver(ctx, a)
 	}
 	for {
-		select {
-		case a := <-s.queue:
-			_ = s.deliver(ctx, a)
-		default:
+		a, ok := s.next()
+		if !ok {
 			return
 		}
+		_ = s.deliver(ctx, a)
 		if ctx.Err() != nil {
-			if n := len(s.queue); n > 0 {
+			if n := s.priority.len() + len(s.queue); n > 0 {
 				slog.Error("vsockwatch.ship.drain_timed_out", "queued_undelivered", n)
 			}
 			return
 		}
 	}
 }
+
+// priorityLane is the reserved queue for high-priority alerts. Unlike the
+// ordinary queue it COALESCES: at most one pending alert per coalescing key, and
+// a newer alert with the same key replaces the pending one in place (latest
+// wins, so the freshest counts are what get delivered) instead of taking
+// another slot. Some high-priority alerts are produced at a rate an attacker
+// drives (a connect flood makes the ring-buffer drop monitor emit a distinct
+// alert per poll, each carrying new counts); without coalescing they would fill
+// the lane and crowd out the alerts it exists for. Delivery order is
+// first-queued-first-delivered among distinct keys; a replacement keeps its
+// predecessor's position. When the lane is full of distinct keys a new key is
+// refused (the caller reports the drop).
+type priorityLane struct {
+	size int
+	// wake is signalled (never blocking) when an alert is pushed, so the Run
+	// loop wakes to deliver it.
+	wake chan struct{}
+
+	mu      sync.Mutex
+	order   []string
+	pending map[string]Alert
+}
+
+func newPriorityLane(size int) *priorityLane {
+	return &priorityLane{size: size, wake: make(chan struct{}, 1), pending: make(map[string]Alert)}
+}
+
+// push queues a, replacing a pending alert with the same coalescing key. It
+// reports false (a is dropped) when a is a new key and the lane is full.
+func (l *priorityLane) push(a Alert) bool {
+	key := coalesceKey(a)
+	l.mu.Lock()
+	if _, ok := l.pending[key]; ok {
+		l.pending[key] = a
+	} else {
+		if len(l.order) >= l.size {
+			l.mu.Unlock()
+			return false
+		}
+		l.order = append(l.order, key)
+		l.pending[key] = a
+	}
+	l.mu.Unlock()
+	select {
+	case l.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// pop removes and returns the oldest pending alert.
+func (l *priorityLane) pop() (Alert, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.order) == 0 {
+		return Alert{}, false
+	}
+	key := l.order[0]
+	l.order = l.order[1:]
+	a := l.pending[key]
+	delete(l.pending, key)
+	return a, true
+}
+
+func (l *priorityLane) len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.order)
+}
+
+// coalesceKey is the identity under which the reserved lane replaces a pending
+// alert: kind, detector and reason text with every run of ASCII digits replaced
+// by "N". Alerts that differ only in the counts they carry (the ring-buffer drop
+// alert's delta and total, an audit lag in seconds) share a key; different
+// reason text never does, so one reason cannot overwrite another. It is computed
+// here, from the Alert alone, so the alert constructors stay unchanged.
+func coalesceKey(a Alert) string {
+	return string(a.Kind) + "\x00" + string(a.Detector) + "\x00" + digitRun.ReplaceAllString(a.Reason, "N")
+}
+
+var digitRun = regexp.MustCompile(`[0-9]+`)
 
 // permanentError is implemented by delivery errors that retrying cannot fix.
 type permanentError interface{ Permanent() bool }

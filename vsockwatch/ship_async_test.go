@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -479,7 +480,7 @@ func TestAsyncShipper_DedupeKeepsDistinctTamperReasons(t *testing.T) {
 			t.Fatalf("Ship: %v", err)
 		}
 	}
-	if got := len(shipper.queue); got != 2 {
+	if got := shipper.priority.len(); got != 2 { // tamper alerts use the reserved queue
 		t.Fatalf("queued %d tamper alerts, want 2 (two distinct reasons, one duplicate)", got)
 	}
 }
@@ -509,5 +510,211 @@ func TestAsyncShipper_FlushDedupeShipsOrphanedRepeatCount(t *testing.T) {
 	shipper.flushDedupe(t.Context())
 	if got := len(remote.snapshot()); got != 1 {
 		t.Fatalf("a second flush re-sent the count (%d deliveries)", got)
+	}
+}
+
+// fillOrdinary enqueues n distinct ordinary alerts without Run draining.
+func fillOrdinary(t *testing.T, s *AsyncShipper, n int) {
+	t.Helper()
+	for i := range n {
+		if err := s.Ship(t.Context(), Alert{Kind: KindVSockAnomaly, PID: uint32(1000 + i), Reason: fmt.Sprintf("ordinary-%d", i)}); err != nil {
+			t.Fatalf("ordinary Ship %d: %v", i, err)
+		}
+	}
+}
+
+// TestAsyncShipper_HighPriorityKindsBypassFullOrdinaryQueue: with the ordinary
+// queue full, a tamper or enforcement-down alert is still accepted, and it is
+// delivered before the ordinary alerts that were queued ahead of it.
+func TestAsyncShipper_HighPriorityKindsBypassFullOrdinaryQueue(t *testing.T) {
+	for _, kind := range []Kind{KindDetectorTamper, KindLSMEnforcementDown} {
+		t.Run(string(kind), func(t *testing.T) {
+			rec := &collectingShipper{}
+			shipper := NewAsyncShipper(rec, 3) // Run not started yet
+			fillOrdinary(t, shipper, 3)
+
+			if err := shipper.Ship(t.Context(), Alert{Kind: KindVSockAnomaly, PID: 9999}); err == nil {
+				t.Fatal("a 4th ordinary alert was accepted; the ordinary queue should be full")
+			}
+			if err := shipper.Ship(t.Context(), Alert{Kind: kind, Reason: "high priority"}); err != nil {
+				t.Fatalf("%s alert rejected while the ordinary queue is full: %v", kind, err)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			startAndWait(t, ctx, cancel, shipper)
+			waitFor(t, "all four queued alerts to be delivered", func() bool { return len(rec.snapshot()) == 4 })
+
+			got := rec.snapshot()
+			if got[0].Kind != kind {
+				t.Errorf("first delivered alert has kind %q, want the %q alert ahead of the 3 queued ordinary ones", got[0].Kind, kind)
+			}
+		})
+	}
+}
+
+// TestAsyncShipper_FullPriorityQueueDropsAndReports: the reserved queue is
+// bounded too; a full one drops and returns an error naming it.
+func TestAsyncShipper_FullPriorityQueueDropsAndReports(t *testing.T) {
+	shipper := NewAsyncShipper(&collectingShipper{}, 4)
+	shipper.priority = newPriorityLane(2)               // Run not started: nothing drains
+	for _, reason := range []string{"alpha", "bravo"} { // distinct reasons: one slot each
+		if err := shipper.Ship(t.Context(), Alert{Kind: KindDetectorTamper, Reason: reason}); err != nil {
+			t.Fatalf("tamper Ship %q: %v", reason, err)
+		}
+	}
+	err := shipper.Ship(t.Context(), Alert{Kind: KindDetectorTamper, Reason: "charlie"})
+	if err == nil {
+		t.Fatal("a tamper alert was accepted past the reserved queue's capacity")
+	}
+	if !strings.Contains(err.Error(), "priority") {
+		t.Errorf("error = %q, want it to say the priority queue is full", err)
+	}
+	// The ordinary queue is unaffected by a full reserved queue.
+	if err := shipper.Ship(t.Context(), Alert{Kind: KindVSockAnomaly, PID: 1}); err != nil {
+		t.Errorf("ordinary alert rejected because the reserved queue is full: %v", err)
+	}
+}
+
+// TestAsyncShipper_ShutdownDrainsPriorityQueueFirst: alerts accepted into the
+// reserved queue are flushed on shutdown, ahead of the ordinary queue.
+func TestAsyncShipper_ShutdownDrainsPriorityQueueFirst(t *testing.T) {
+	rec := &collectingShipper{}
+	shipper := NewAsyncShipper(rec, 4)
+	fillOrdinary(t, shipper, 2)
+	if err := shipper.Ship(t.Context(), Alert{Kind: KindLSMEnforcementDown, Reason: "down"}); err != nil {
+		t.Fatalf("Ship: %v", err)
+	}
+	shipper.drain()
+	got := rec.snapshot()
+	if len(got) != 3 || got[0].Kind != KindLSMEnforcementDown {
+		t.Fatalf("drained %+v, want 3 alerts with the enforcement-down alert first", got)
+	}
+}
+
+func TestKind_HighPriority(t *testing.T) {
+	tests := map[Kind]bool{
+		KindDetectorTamper:     true,
+		KindLSMEnforcementDown: true,
+		KindVSockAnomaly:       false,
+		KindVSockLSMBlock:      false,
+		KindLSMPinRefreshed:    false,
+		Kind(""):               false,
+	}
+	for k, want := range tests {
+		if got := k.highPriority(); got != want {
+			t.Errorf("Kind(%q).highPriority() = %v, want %v", k, got, want)
+		}
+	}
+}
+
+// dropStyleAlert is shaped like the ring-buffer drop monitor's alert: the same
+// reason text every time except for the counts.
+func dropStyleAlert(delta, total int) Alert {
+	return NewTamperAlert(SourceEBPF, fmt.Sprintf(
+		"tracepoint ring buffer dropped %d event(s) since the last check (%d total): connect events were lost, so detection has a blind spot",
+		delta, total))
+}
+
+// TestAsyncShipper_PriorityLaneCoalescesAttackerDrivenAlerts: a connect flood
+// makes the drop monitor emit a distinct-looking alert per poll. They must share
+// one reserved slot (latest wins), leave room for other reasons, and never be
+// able to evict or overwrite them.
+func TestAsyncShipper_PriorityLaneCoalescesAttackerDrivenAlerts(t *testing.T) {
+	rec := &collectingShipper{}
+	shipper := NewAsyncShipper(rec, 8)
+	shipper.priority = newPriorityLane(2) // Run not started: nothing drains
+
+	for i := 1; i <= 1000; i++ {
+		if err := shipper.Ship(t.Context(), dropStyleAlert(i, i*10)); err != nil {
+			t.Fatalf("drop-style alert %d rejected: %v", i, err)
+		}
+	}
+	if got := shipper.priority.len(); got != 1 {
+		t.Fatalf("1000 alerts differing only in numbers occupy %d reserved slots, want 1", got)
+	}
+	// A different reason is still accepted, and takes the second slot.
+	removed := NewTamperAlert(SourceAuditd, "auditctl rule with key=cerberus_vsock_watch is no longer present")
+	if err := shipper.Ship(t.Context(), removed); err != nil {
+		t.Fatalf("audit-rule-removed alert rejected while drop alerts are pending: %v", err)
+	}
+	// More drop alerts coalesce into their own slot; they do not displace it.
+	if err := shipper.Ship(t.Context(), dropStyleAlert(5000, 50000)); err != nil {
+		t.Fatalf("drop-style alert rejected: %v", err)
+	}
+	if got := shipper.priority.len(); got != 2 {
+		t.Fatalf("reserved slots in use = %d, want 2 (one per reason)", got)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	startAndWait(t, ctx, cancel, shipper)
+	waitFor(t, "both reserved alerts to be delivered", func() bool { return len(rec.snapshot()) == 2 })
+	got := rec.snapshot()
+	if !strings.Contains(got[0].Reason, "dropped 5000 event(s)") || !strings.Contains(got[0].Reason, "(50000 total)") {
+		t.Errorf("delivered drop alert = %q, want the latest one (5000 / 50000)", got[0].Reason)
+	}
+	if got[1].Reason != removed.Reason {
+		t.Errorf("second delivered alert = %q, want the audit-rule-removed alert", got[1].Reason)
+	}
+}
+
+// TestAsyncShipper_PriorityLaneNeverMixesDifferentReasons: alerts that differ in
+// more than their numbers, kind or detector keep separate slots.
+func TestAsyncShipper_PriorityLaneNeverMixesDifferentReasons(t *testing.T) {
+	shipper := NewAsyncShipper(&collectingShipper{}, 8)
+	alerts := []Alert{
+		NewTamperAlert(SourceAuditd, "auditd lag 12s exceeds threshold"),
+		NewTamperAlert(SourceAuditd, "auditd rotation gap of 12s"),
+		NewTamperAlert(SourceEBPF, "auditd lag 12s exceeds threshold"),
+		NewLSMEnforcementDownAlert("auditd lag 12s exceeds threshold"),
+		NewTamperAlert(SourceAuditd, "auditd lag 12s exceeds threshold, lost 3 records"),
+	}
+	for i, a := range alerts {
+		if err := shipper.Ship(t.Context(), a); err != nil {
+			t.Fatalf("alert %d rejected: %v", i, err)
+		}
+	}
+	if got := shipper.priority.len(); got != len(alerts) {
+		t.Fatalf("reserved slots in use = %d, want %d: distinct reasons/kinds/detectors must not share a slot", got, len(alerts))
+	}
+}
+
+// TestAsyncShipper_PriorityLaneKeepsOrderAndDropsWhenFullOfDistinctKeys: replacing
+// an alert keeps its queue position; a new key past capacity drops and reports.
+func TestAsyncShipper_PriorityLaneKeepsOrderAndDropsWhenFullOfDistinctKeys(t *testing.T) {
+	rec := &collectingShipper{}
+	shipper := NewAsyncShipper(rec, 8)
+	shipper.priority = newPriorityLane(2)
+
+	for _, a := range []Alert{
+		NewTamperAlert(SourceAuditd, "first reason 1"),
+		NewTamperAlert(SourceAuditd, "second reason 1"),
+		NewTamperAlert(SourceAuditd, "first reason 2"), // replaces the first, keeps its position
+	} {
+		if err := shipper.Ship(t.Context(), a); err != nil {
+			t.Fatalf("Ship(%q): %v", a.Reason, err)
+		}
+	}
+	if err := shipper.Ship(t.Context(), NewTamperAlert(SourceAuditd, "third reason")); err == nil {
+		t.Fatal("a third distinct reason was accepted by a 2-slot lane")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	startAndWait(t, ctx, cancel, shipper)
+	waitFor(t, "two deliveries", func() bool { return len(rec.snapshot()) == 2 })
+	got := rec.snapshot()
+	if got[0].Reason != "first reason 2" || got[1].Reason != "second reason 1" {
+		t.Errorf("delivered %q then %q, want \"first reason 2\" then \"second reason 1\"", got[0].Reason, got[1].Reason)
+	}
+}
+
+func TestCoalesceKey_NormalisesDigitRuns(t *testing.T) {
+	a := dropStyleAlert(1, 2)
+	b := dropStyleAlert(123456, 7890123)
+	if coalesceKey(a) != coalesceKey(b) {
+		t.Errorf("keys differ for reasons that differ only in digits:\n%q\n%q", coalesceKey(a), coalesceKey(b))
+	}
+	other := NewTamperAlert(SourceEBPF, "lsm ring buffer dropped 1 event(s) since the last check (2 total): connect events were lost")
+	if coalesceKey(a) == coalesceKey(other) {
+		t.Error("keys equal for different reasons")
 	}
 }

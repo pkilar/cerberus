@@ -47,6 +47,29 @@ const (
 	KindLSMPinRefreshed Kind = "lsm_pin_refreshed"
 )
 
+// highPriority reports whether alerts of this kind use AsyncShipper's reserved
+// lane: the two kinds that say "the detection or enforcement you rely on is gone
+// or interfered with". Producers (every call site in vsockwatch/ and cmd/):
+//
+//   - KindDetectorTamper, via NewTamperAlert: TamperWatch (auditd rule removed),
+//     the ring-buffer drop monitor (vsockwatch/ebpf/drops.go, one alert per poll
+//     in which the kernel dropped events), and cmd/cerberus-vsock-watch's
+//     detector-stopped and all-detectors-down reports.
+//   - KindLSMEnforcementDown, via NewLSMEnforcementDownAlert: main's
+//     lsmEnforceFatal, once per process.
+//
+// Not all of those are rare: the drop monitor's rate follows the connect rate,
+// which an unprivileged local process drives, and each alert carries new counts.
+// The lane therefore COALESCES (priorityLane): one pending alert per kind,
+// detector and reason-with-digits-normalised, latest wins, so a flood occupies
+// one slot and cannot crowd out the others. KindVSockLSMBlock is deliberately
+// NOT here even when it records an actual denial: it is emitted per denied
+// connect, with a different pid each time, so it would be a flood of distinct
+// keys.
+func (k Kind) highPriority() bool {
+	return k == KindDetectorTamper || k == KindLSMEnforcementDown
+}
+
 // Alert is the structured payload shipped on every alert-worthy Event or
 // detector-tampering condition. Fields are exported so it marshals cleanly
 // to JSON, matching Cerberus's LOG_FORMAT=json convention elsewhere in the
