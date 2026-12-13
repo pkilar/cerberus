@@ -44,7 +44,7 @@ export CERBERUS_CACERT=/etc/pki/ca-trust/source/anchors/cerberus-ca.pem
 | --------------------- | ----------------------- | --------------------------------------------------------------- |
 | `CERBERUS_URL`        | *(required)*            | Base URL of the signing API; must be `https://`. `/sign` is appended. |
 | `CERBERUS_CACERT`     | system trust            | CA bundle to trust for the API's TLS cert.                      |
-| `CSSH_PUBKEY`         | `~/.ssh/id_ecdsa.pub`   | Public key to sign. The matching private key must exist.        |
+| `CSSH_PUBKEY`         | `~/.ssh/id_ecdsa.pub`   | Public key to sign; the path must end in `.pub`. The matching private key must exist. |
 | `CSSH_REFRESH_BEFORE` | `300`                   | Re-sign if cert expires within this many seconds.               |
 | `CSSH_PRINCIPALS`     | *(unset)*               | Comma-separated principals to request. If unset, `cssh` requests the destination's login user, resolved via `ssh -G` (falling back to your local login name). |
 | `CSSH_AUTOGEN`        | `1` (on)                | Auto-generate a passphraseless ECDSA P-384 keypair when the key is missing. Set `0`/`false`/`no`/`off` to disable and error instead. |
@@ -339,6 +339,8 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
 | `cssh: signing failed (HTTP 401): ...`                      | SPNEGO auth was rejected. Common causes: keytab kvno mismatch with the KDC, clock skew >5 min, no TGT. |
 | sshd rejects with `Certificate option "permit-pty" corrupt` | Server-side config bug — a flag-style cert extension was given a non-empty value. Fix the YAML.        |
 | ssh asks for a password                                     | The cert was issued for a different principal than the SSH login name. Use `--principals <login>`.     |
+| `cssh: the public key path must end in .pub; ...`          | `CSSH_PUBKEY`/`--pubkey` names a file without the `.pub` suffix, usually the private key. Pass the `.pub` file. |
+| `cssh: <path> is not a single-line public key ...`          | The file is not exactly one `<type> <base64> [comment]` line, or it mentions `PRIVATE KEY`. `cssh` uploads the file as is, so it refuses anything else before sending. |
 | `cssh: OIDC auth needs CSSH_OIDC_ISSUER and CSSH_OIDC_CLIENT_ID` | `CSSH_AUTH=oidc`/`--oauth` but the issuer/client aren't set. Set them (see [OIDC authentication](#oidc-authentication-device-flow)). |
 | `cssh: issuer advertises no device_authorization_endpoint`  | The IdP's discovery doc lacks device-grant support, or the client isn't allowed to use it. Enable the device flow for the client. |
 | `cssh: device code expired ...`                             | You didn't approve in the browser in time. Run `cssh --oauth` again.                                   |

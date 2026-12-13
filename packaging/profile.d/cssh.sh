@@ -178,6 +178,38 @@ _cssh_curl_cfg() {
     printf '%s = "%s"\n' "$_opt" "$(printf '%s' "$_val" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
 }
 
+# _cssh_pubkey_file_ok succeeds only for a file that is safe to upload as the
+# public key to sign: a regular, readable file whose whole content is one
+# `<type> <base64> [comment]` line (one optional trailing newline), with no
+# control character and no "PRIVATE KEY" anywhere in it. cssh uploads this file
+# verbatim, so `--pubkey ~/.ssh/id_ecdsa` (the private half) or a .pub file that
+# was overwritten with one must be stopped here, before anything is sent.
+#   $1 = path
+_cssh_pubkey_file_ok() {
+    local _f="$1" _size _plain _line _type _rest _blob _comment
+    [ -f "$_f" ] && [ -r "$_f" ] || return 1
+    _size=$(LC_ALL=C wc -c < "$_f" | tr -d ' ')
+    case "$_size" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_size" -gt 0 ] && [ "$_size" -le 16384 ] || return 1
+    # A NUL would hide the rest of the file from the line checks below.
+    _plain=$(LC_ALL=C tr -d '\000' < "$_f" | wc -c | tr -d ' ')
+    [ "$_plain" = "$_size" ] || return 1
+    if LC_ALL=C grep -aqF 'PRIVATE KEY' "$_f"; then return 1; fi
+    [ "$(LC_ALL=C awk 'END{print NR}' "$_f")" = 1 ] || return 1
+    _line=$(LC_ALL=C awk 'NR==1{print; exit}' "$_f")
+    case "$_line" in *' '*) ;; *) return 1 ;; esac
+    _type=${_line%% *}
+    _rest=${_line#* }
+    _blob=${_rest%% *}
+    _comment=
+    case "$_rest" in *' '*) _comment=${_rest#* } ;; esac
+    [ -n "$_type" ] && [ -n "$_blob" ] || return 1
+    case "$_type" in *[!A-Za-z0-9@._-]*) return 1 ;; esac
+    case "$_blob" in *[!A-Za-z0-9+/=]*) return 1 ;; esac
+    case "$_comment" in *[[:cntrl:]]*) return 1 ;; esac
+    return 0
+}
+
 # _cssh_oidc_store persists an OAuth token-endpoint response to the on-disk cache
 # (mode 0600) and prints the token to send (per CSSH_OIDC_TOKEN) to stdout.
 #   $1 = path to the token-endpoint JSON response
@@ -700,6 +732,17 @@ EOF
         unset -f _cssh_check_krb
         return 2
     fi
+    # The key file is uploaded to the server as is, so the path has to name the
+    # public half. Without a .pub suffix `${pubkey%.pub}` below would also make the
+    # private key and the upload one and the same file.
+    case "$pubkey" in
+        ?*.pub) ;;
+        *)
+            printf 'cssh: the public key path must end in .pub; pass the .pub file, not the private key: %s\n' "$pubkey" >&2
+            unset -f _cssh_check_krb
+            return 2
+            ;;
+    esac
     local privkey="${pubkey%.pub}"
 
     # Auto-generate an ECDSA P-384 keypair when NEITHER half exists, so a first-time
@@ -882,6 +925,13 @@ EOF
             printf 'cssh: jq is required for JSON parsing\n' >&2
             unset -f _cssh_check_krb
             return 1
+        fi
+        # Whatever is read from $pubkey goes to the server: make sure it is a
+        # public key and nothing else (a private key under a .pub name, extra lines).
+        if ! _cssh_pubkey_file_ok "$pubkey"; then
+            printf 'cssh: %s is not a single-line public key (<type> <base64> [comment]); refusing to send it\n' "$pubkey" >&2
+            unset -f _cssh_check_krb
+            return 2
         fi
         # Build the request body first so an empty principal set fails fast,
         # before any (possibly interactive) authentication.
