@@ -49,9 +49,18 @@ type auditRecord struct {
 
 // parseAuditLine parses a single audit log line. ok is false for lines that
 // don't match the expected `type=X msg=audit(...):` shape (blank lines,
-// continuation lines, or unrelated record types we don't care about).
+// continuation lines, or unrelated record types we don't care about). With
+// auditd.conf's name_format set (hostname, fqd, numeric or user) every line is
+// led by one `node=<name> ` token before `type=`; that one token is skipped.
 func parseAuditLine(line string) (rec auditRecord, ok bool) {
 	line = strings.TrimSpace(line)
+	if rest, found := strings.CutPrefix(line, "node="); found {
+		name, after, found := strings.Cut(rest, " ")
+		if !found || name == "" {
+			return auditRecord{}, false
+		}
+		line = strings.TrimLeft(after, " ")
+	}
 	if line == "" || !strings.HasPrefix(line, "type=") {
 		return auditRecord{}, false
 	}
@@ -147,6 +156,11 @@ const (
 	// auditCtxCheckLines is the most lines the read loop handles between ctx
 	// checks, so a large backlog cannot delay shutdown.
 	auditCtxCheckLines = 256
+	// auditUnparseableThreshold is how many consecutive non-blank lines may fail
+	// to parse before the watcher declares the log unreadable.
+	auditUnparseableThreshold = 50
+	// auditBadLineBytes is how much of the first unparseable line is logged.
+	auditBadLineBytes = 40
 )
 
 // pending is the half-assembled state of one audit event, keyed by msgID.
@@ -357,8 +371,11 @@ type AuditWatcher struct {
 
 	// hmu guards the health state below, which Healthy reads from other
 	// goroutines while the read loop updates it.
-	hmu     sync.Mutex
-	lagging bool
+	hmu         sync.Mutex
+	lagging     bool
+	badRun      int    // consecutive non-blank lines that failed to parse
+	firstBad    string // the first of them, cut to auditBadLineBytes
+	unparseable bool
 }
 
 func (w *AuditWatcher) clock() time.Time {
@@ -369,15 +386,59 @@ func (w *AuditWatcher) clock() time.Time {
 }
 
 // Healthy reports whether the watcher is keeping up: false while it is more
-// than auditLagThreshold behind the records it is processing. A watcher that
-// has not started yet, or has read everything on disk, is healthy. Safe to
+// than auditLagThreshold behind the records it is processing, or while the
+// log it is reading does not parse (auditUnparseableThreshold consecutive
+// lines failed). A watcher that has not started yet, or has read everything
+// on disk, is healthy. Safe to
 // call from any goroutine; cmd/cerberus-vsock-watch gates the external
 // heartbeat on it so a detector that is minutes behind turns the dead-man's
 // switch red instead of vouching for itself.
 func (w *AuditWatcher) Healthy() bool {
 	w.hmu.Lock()
 	defer w.hmu.Unlock()
-	return !w.lagging
+	return !w.lagging && !w.unparseable
+}
+
+// noteUnparsed counts a line that failed to parse. A blank line is neither a
+// failure nor a success. A long enough run means the log is not in the format
+// this parser understands, which would otherwise leave the detector reading
+// nothing, silently.
+func (w *AuditWatcher) noteUnparsed(ctx context.Context, line string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return
+	}
+	w.hmu.Lock()
+	w.badRun++
+	if w.badRun == 1 {
+		w.firstBad = line[:min(len(line), auditBadLineBytes)]
+	}
+	trip := w.badRun == auditUnparseableThreshold && !w.unparseable
+	first := w.firstBad
+	if trip {
+		w.unparseable = true
+	}
+	w.hmu.Unlock()
+	if !trip {
+		return
+	}
+	slog.Error("vsockwatch.audit.unparseable", "path", w.Path, "consecutive", auditUnparseableThreshold,
+		"first_line", fmt.Sprintf("%q", first),
+		"hint", "the audit log is not in the expected record format, so no connect can be detected through it")
+	w.shipTamper(ctx, fmt.Sprintf("the audit log does not parse: %d consecutive lines are not audit records; "+
+		"vsock-connect detection through auditd is blind", auditUnparseableThreshold))
+}
+
+// noteParsed records a line that parsed, ending any run of failures.
+func (w *AuditWatcher) noteParsed() {
+	w.hmu.Lock()
+	w.badRun = 0
+	recovered := w.unparseable
+	w.unparseable = false
+	w.hmu.Unlock()
+	if recovered {
+		slog.Info("vsockwatch.audit.parse_recovered", "path", w.Path)
+	}
 }
 
 // noteLag records how far behind the watcher is, from the timestamp of the
@@ -694,8 +755,10 @@ func rotatedAfter(path string, cur, kept os.FileInfo) (newer []rotation, numbere
 func (w *AuditWatcher) handleLine(ctx context.Context, corr *correlator, line string) {
 	rec, ok := parseAuditLine(line)
 	if !ok {
+		w.noteUnparsed(ctx, line)
 		return
 	}
+	w.noteParsed()
 	w.noteLag(ctx, rec.msgID)
 	ev, ok := corr.feed(rec)
 	if !ok {

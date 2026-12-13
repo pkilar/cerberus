@@ -1089,6 +1089,159 @@ func TestAuditWatcher_Healthy_IsRaceFree(t *testing.T) {
 	wg.Wait()
 }
 
+func TestParseAuditLine_NodePrefix(t *testing.T) {
+	line := `node=audit-host.example type=SYSCALL msg=audit(1626272718.123:456): arch=c000003e syscall=42 pid=4242 uid=999 exe="/usr/bin/x"`
+	rec, ok := parseAuditLine(line)
+	if !ok {
+		t.Fatal("a line led by node=<name> (auditd name_format) did not parse")
+	}
+	if rec.recordType != "SYSCALL" || rec.msgID != "1626272718.123:456" {
+		t.Errorf("recordType=%q msgID=%q, want SYSCALL and 1626272718.123:456", rec.recordType, rec.msgID)
+	}
+	if rec.fields["pid"] != "4242" || rec.fields["exe"] != "/usr/bin/x" {
+		t.Errorf("fields = %v", rec.fields)
+	}
+}
+
+func TestParseAuditLine_NodePrefixWithoutType(t *testing.T) {
+	good := `node=h type=SYSCALL msg=audit(1.000:1): pid=1`
+	if _, ok := parseAuditLine(good); !ok {
+		t.Fatal("control line did not parse")
+	}
+	for name, line := range map[string]string{
+		"node but no type":    `node=h msg=audit(1.000:1): pid=1`,
+		"node alone":          `node=h`,
+		"node with no value":  `node= type=SYSCALL msg=audit(1.000:1): pid=1`,
+		"two tokens before":   `node=h extra type=SYSCALL msg=audit(1.000:1): pid=1`,
+		"node twice":          `node=h node=h type=SYSCALL msg=audit(1.000:1): pid=1`,
+		"node after the type": `type=SYSCALL node=h msg=audit(1.000:1): pid=1`,
+	} {
+		if name == "node after the type" {
+			// Not a node prefix at all: it is an ordinary line whose first
+			// token is type=, which parses; the node field is just another key.
+			if _, ok := parseAuditLine(line); !ok {
+				t.Errorf("%s: want it to parse as an ordinary line", name)
+			}
+			continue
+		}
+		if rec, ok := parseAuditLine(line); ok {
+			t.Errorf("%s: parsed as %+v, want rejected", name, rec)
+		}
+	}
+}
+
+func TestCorrelator_PairsNodePrefixedRecords(t *testing.T) {
+	c := newCorrelator()
+	feedLine(t, c, `node=h1 `+syscallLine("1.000:1"))
+	ev, ok := feedLine(t, c, `node=h1 `+sockaddrLine("1.000:1"))
+	if !ok || ev.PID != 7 || !ev.Addr.IsEnclaveTarget() {
+		t.Fatalf("ev=%+v ok=%v, want the node-prefixed pair to pair", ev, ok)
+	}
+}
+
+func TestAuditWatcher_Run_AlertsWithNodePrefix(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "audit.log")
+	mustWrite(t, log, "")
+	ship := &fakeShipper{}
+	w := &AuditWatcher{
+		Path: log, PollInterval: 10 * time.Millisecond,
+		Allowlist: testAllowlist(999, nil, 0, errors.New("no cgroup")), Shipper: ship,
+	}
+	ready := make(chan struct{})
+	go func() { _ = w.Run(t.Context(), func() { close(ready) }) }()
+	<-ready
+
+	id := auditMsgID(time.Now(), 1)
+	var b strings.Builder
+	for _, l := range strings.Split(strings.TrimSpace(auditConnectLines(id, 4242, sockaddrVMHex(40, 5000, 16))), "\n") {
+		b.WriteString("node=audit-host.example " + l + "\n")
+	}
+	f, err := os.OpenFile(log, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(b.String())
+	_ = f.Close()
+
+	if !waitUntil(3*time.Second, func() bool { return ship.anomalyPIDs()[4242] == 1 }) {
+		t.Fatalf("no alert for a node-prefixed connect: %v", ship.anomalyPIDs())
+	}
+	if !w.Healthy() {
+		t.Error("a log that parses must leave the watcher healthy")
+	}
+}
+
+func TestAuditWatcher_Unparseable_Threshold(t *testing.T) {
+	logs := captureLogs(t)
+	clk := newFakeClock()
+	w, ship, corr := lagWatcher(clk)
+	ctx := t.Context()
+	garbage := func(i int) string {
+		return fmt.Sprintf(`{"json":"line %d","not":"an audit record, and long enough to be cut"}`, i)
+	}
+
+	for i := range auditUnparseableThreshold - 1 {
+		w.handleLine(ctx, corr, garbage(i))
+	}
+	w.handleLine(ctx, corr, "   \n") // blank lines neither count nor reset
+	if !w.Healthy() {
+		t.Fatalf("unhealthy after %d unparseable lines, want the threshold of %d", auditUnparseableThreshold-1, auditUnparseableThreshold)
+	}
+	w.handleLine(ctx, corr, garbage(auditUnparseableThreshold-1))
+	if w.Healthy() {
+		t.Fatalf("still healthy after %d consecutive unparseable lines", auditUnparseableThreshold)
+	}
+	for i := range 200 {
+		w.handleLine(ctx, corr, garbage(1000+i))
+	}
+	if tm := ship.tamperAlerts(); len(tm) != 1 || tm[0].Detector != SourceAuditd {
+		t.Errorf("tamper alerts = %+v, want exactly one from the auditd detector", tm)
+	}
+	if n := logs.count("vsockwatch.audit.unparseable"); n != 1 {
+		t.Errorf("unparseable logged %d times, want 1", n)
+	}
+	// The first offending line is logged, cut to 40 bytes: its start is there,
+	// the rest of it and later lines are not.
+	if logs.count(`line 0`) != 1 || logs.count(`an audit record,`) != 1 {
+		t.Error("log does not carry the first 40 bytes of the first offending line")
+	}
+	if logs.count(`and long enough`) != 0 || logs.count(`line 1\`) != 0 {
+		t.Error("log carries more than the first 40 bytes of the first offending line")
+	}
+
+	// The first line that parses recovers it.
+	w.handleLine(ctx, corr, procTitleAt(clk.Now()))
+	if !w.Healthy() {
+		t.Error("a parseable line must recover the watcher")
+	}
+	if n := logs.count("vsockwatch.audit.parse_recovered"); n != 1 {
+		t.Errorf("parse_recovered logged %d times, want 1", n)
+	}
+	// And a fresh run of failures alerts again.
+	for i := range auditUnparseableThreshold {
+		w.handleLine(ctx, corr, garbage(i))
+	}
+	if w.Healthy() || len(ship.tamperAlerts()) != 2 {
+		t.Errorf("healthy=%v tamper=%d, want unhealthy with a second alert", w.Healthy(), len(ship.tamperAlerts()))
+	}
+}
+
+func TestAuditWatcher_Unparseable_ParseableLineResetsTheRun(t *testing.T) {
+	clk := newFakeClock()
+	w, ship, corr := lagWatcher(clk)
+	ctx := t.Context()
+	for round := range 3 {
+		for i := range auditUnparseableThreshold - 1 {
+			w.handleLine(ctx, corr, fmt.Sprintf("garbage %d %d", round, i))
+		}
+		w.handleLine(ctx, corr, procTitleAt(clk.Now()))
+	}
+	if !w.Healthy() || len(ship.tamperAlerts()) != 0 {
+		t.Errorf("healthy=%v tamper=%d, want healthy with no alert: the run never reached the threshold",
+			w.Healthy(), len(ship.tamperAlerts()))
+	}
+}
+
 // alertOrder returns the pids of the vsock-anomaly alerts in shipping order.
 func (f *fakeShipper) alertOrder() []uint32 {
 	f.mu.Lock()

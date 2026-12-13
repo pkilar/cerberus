@@ -243,6 +243,13 @@ does not blind it:
   them, or a listed rotation cannot be opened, records may have been lost (`num_logs` too small, logs removed, or
   rotation faster than the watcher can follow): `vsockwatch.audit.rotation_gap` is logged and one
   `detector_tampering` alert ships. Raise `num_logs` in `auditd.conf` if a flood can outrun rotation on your hosts.
+- *`name_format`.* With `name_format = hostname|fqd|numeric|user` in `auditd.conf`, auditd leads every line with
+  `node=<name> `; the parser skips exactly one such token before `type=` (a line with `node=` but no `type=` is
+  still rejected). *Unreadable log is loud.* The watcher counts consecutive non-blank lines that fail to parse;
+  at 50 in a row it logs `vsockwatch.audit.unparseable` (Error, with the first 40 bytes of the first offending
+  line, quoted), ships one `detector_tampering` alert and `Healthy()` turns false, so the heartbeat (§4.4) is
+  withheld. This is what a log in an unsupported format (or the wrong file) looks like; the first line that
+  parses logs `vsockwatch.audit.parse_recovered` and clears it.
 - *Event time and lag.* An audit event carries the time auditd stamped on the record (`msg=audit(<sec>.<ms>:...)`),
   not the time it was processed. The watcher tracks how far behind that stamp it is; beyond 30 s it logs
   `vsockwatch.audit.lagging`, ships one `detector_tampering` alert, and `AuditWatcher.Healthy()` turns false, which
