@@ -32,6 +32,27 @@ func TestPrincipalLimiter_PerPrincipalBuckets(t *testing.T) {
 	}
 }
 
+// TestPrincipalLimiter_KeyIsCaseFolded verifies that spellings of one name
+// that differ only in case share a single bucket, so a directory that treats
+// names case-insensitively cannot hand one user a bucket per spelling.
+func TestPrincipalLimiter_KeyIsCaseFolded(t *testing.T) {
+	p := newPrincipalLimiterWith(0, 2, time.Now)
+
+	for i, who := range []string{"Alice@EXAMPLE.COM", "alice@EXAMPLE.COM"} {
+		if !p.allow(who) {
+			t.Fatalf("request %d (%q) should be allowed within the shared burst", i+1, who)
+		}
+	}
+	for _, who := range []string{"ALICE@EXAMPLE.COM", "alice@EXAMPLE.COM", "Alice@EXAMPLE.COM"} {
+		if p.allow(who) {
+			t.Errorf("%q was allowed after the shared burst was spent: want denied", who)
+		}
+	}
+	if got := len(p.m); got != 1 {
+		t.Errorf("limiter holds %d buckets for one name in three spellings, want 1", got)
+	}
+}
+
 func TestPrincipalLimiter_DefaultsFromEnv(t *testing.T) {
 	t.Setenv("RATE_LIMIT_RPS", "1")
 	t.Setenv("RATE_LIMIT_BURST", "3")
@@ -190,9 +211,9 @@ func TestPrincipalLimiter_KeepsRecentlyUsedEntries(t *testing.T) {
 	p.allow("carol@EXAMPLE.COM")
 
 	p.mu.Lock()
-	_, alice := p.m["alice@EXAMPLE.COM"]
-	_, bob := p.m["bob@EXAMPLE.COM"]
-	_, carol := p.m["carol@EXAMPLE.COM"]
+	_, alice := p.m["alice@example.com"]
+	_, bob := p.m["bob@example.com"]
+	_, carol := p.m["carol@example.com"]
 	p.mu.Unlock()
 	if !alice || bob || !carol {
 		t.Fatalf("alice kept=%v bob kept=%v carol kept=%v; want true, false, true", alice, bob, carol)

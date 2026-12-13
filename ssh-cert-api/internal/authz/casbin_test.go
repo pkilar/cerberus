@@ -1031,6 +1031,50 @@ func TestAuthorizeSelf_RootAllowedByDefault(t *testing.T) {
 	}
 }
 
+// TestAuthorizeSelf_DenylistIsCaseInsensitive verifies self_principal.deny folds
+// case on both sides: with "root" denied, Root@FOO.COM must not obtain the
+// principal "Root" (which an account lookup on a case-insensitive directory or
+// filesystem would treat as root), and a denied entry written in mixed case
+// blocks the lower-case spelling too.
+func TestAuthorizeSelf_DenylistIsCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, deny, principal string
+	}{
+		{"upper-case caller", "root", "Root@FOO.COM"},
+		{"all-caps caller", "root", "ROOT@FOO.COM"},
+		{"mixed-case entry", "Deploy", "deploy@FOO.COM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, err := NewCasbinAuthorizer(selfCfg(true, []string{"FOO.COM"}, []string{tc.deny}), nil)
+			if err != nil {
+				t.Fatalf("NewCasbinAuthorizer: %v", err)
+			}
+			res, err := a.AuthorizeSelf(t.Context(), tc.principal)
+			if err != nil {
+				t.Fatalf("AuthorizeSelf: %v", err)
+			}
+			if res.Allowed {
+				t.Errorf("%q was allowed with deny=[%q], granted %v: want refused", tc.principal, tc.deny, res.GrantedPrincipals)
+			}
+		})
+	}
+
+	// A name that is not on the list is still issued with its exact spelling.
+	a, err := NewCasbinAuthorizer(selfCfg(true, []string{"FOO.COM"}, []string{"root"}), nil)
+	if err != nil {
+		t.Fatalf("NewCasbinAuthorizer: %v", err)
+	}
+	res, err := a.AuthorizeSelf(t.Context(), "Alice@FOO.COM")
+	if err != nil {
+		t.Fatalf("AuthorizeSelf: %v", err)
+	}
+	if !res.Allowed || len(res.GrantedPrincipals) != 1 || res.GrantedPrincipals[0] != "Alice" {
+		t.Errorf("Alice@FOO.COM: allowed=%v granted=%v, want allowed with [Alice]", res.Allowed, res.GrantedPrincipals)
+	}
+}
+
 func TestAuthorizeSelf_RootDeniedWhenExplicitlyOnDenylist(t *testing.T) {
 	t.Parallel()
 	// An operator who still wants to block self-issued root certs can opt

@@ -143,7 +143,8 @@ observability_http:
 #     shops list their one realm.
 #   - `deny` lists short uids that may never be self-issued. There is no
 #     hardcoded floor — "root" is self-issuable like any other uid, since this
-#     is the intended path for replacing static root SSH keys. Add "root" here
+#     is the intended path for replacing static root SSH keys. Entries match
+#     case-insensitively (Root is refused when root is listed). Add "root" here
 #     yourself if you want to keep denying it; otherwise add shared/role
 #     accounts you don't want self-issued (e.g. deploy, postgres).
 #   - `certificate_rules` supplies validity/permissions/etc. for the issued cert;

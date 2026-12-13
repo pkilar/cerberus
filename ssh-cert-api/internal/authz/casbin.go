@@ -434,11 +434,14 @@ func (ca *CasbinAuthorizer) AuthorizeAll(ctx context.Context, userPrincipal stri
 // selfDenySet builds the self-issuance denylist from config. There is no
 // hardcoded floor: self_principal is how Cerberus replaces static root SSH
 // keys, so a caller's own uid — including "root" — is self-issuable unless an
-// operator explicitly lists it in self_principal.deny.
+// operator explicitly lists it in self_principal.deny. Entries are stored
+// lower-cased and the caller's uid is lower-cased to look it up, so Root@REALM
+// cannot slip past a denied "root" on a directory that ignores case; the issued
+// principal keeps the caller's exact spelling.
 func selfDenySet(deny []string) map[string]struct{} {
 	m := make(map[string]struct{}, len(deny))
 	for _, d := range deny {
-		m[d] = struct{}{}
+		m[strings.ToLower(d)] = struct{}{}
 	}
 	return m
 }
@@ -467,7 +470,7 @@ func (ca *CasbinAuthorizer) selfEligibleUID(userPrincipal string) (uid string, o
 	if _, ok := ca.selfRealms[realm]; !ok {
 		return "", false
 	}
-	if _, denied := ca.selfDeny[uid]; denied {
+	if _, denied := ca.selfDeny[strings.ToLower(uid)]; denied {
 		return "", false
 	}
 	return uid, true
