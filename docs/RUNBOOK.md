@@ -399,6 +399,8 @@ make eif-arm64
 
 An EIF can only be built on hardware of the architecture it targets: `nitro-cli` assembles the image around the kernel and bootstrap blobs under `/usr/share/nitro_enclaves/blobs`, and only the host's architecture is present there. `docker buildx` will happily emulate a foreign-arch container and `nitro-cli` will then fail on the missing blobs, so `make eif` builds only the native one, and `make eif-<other-arch>` refuses up front with that explanation. Build the other architecture on hardware of that architecture. (`ALLOW_CROSS_EIF=1` overrides the refusal for a host that genuinely has the target's blobs installed.)
 
+The enclave image's inputs are fixed so that PCR0 only moves when you change something: the `Dockerfile` pins its base to `amazonlinux:2023@sha256:<index digest>` (the multi-arch index, so both architectures resolve through one pin; the file has the refresh command), and `make build-<arch>` compiles the signer with `CGO_ENABLED=0 -trimpath -buildvcs=false`, so the binary is static and carries neither the builder's paths nor its VCS state. This is **not** a claim that the EIF is bit-for-bit reproducible: file timestamps in the image layers and the `nitro-cli` build itself are still inputs. **The first EIF built from a tree with the pinned base has a different PCR0 from any earlier one** (the base moved, and the binary changed): update the KMS policy's PCR0 condition from the new `pcr-manifest-<arch>.json` before deploying it. Bumping the base digest (Dependabot opens a PR for it) changes PCR0 again.
+
 **Output files:**
 - `ssh-cert-signer/ssh-cert-signer-amd64.eif`
 - `ssh-cert-signer/ssh-cert-signer-arm64.eif`
