@@ -323,6 +323,32 @@ does not suppress the heartbeat. Only "every detector down" additionally exits t
 to restart. Limit: this keys on the detector goroutine ending. A BPF link detached out from under a still
 running process does not by itself end the goroutine, so it is not detected by this mechanism.
 
+**Audit-path tamper signals** (`vsockwatch/tamper.go`, `TamperWatch`). Besides "the rule is no longer listed", the
+periodic check also reads `auditctl -s` (`enabled`, `pid`, `lost`, `backlog`, `backlog_limit`), because the rule can
+stay listed while audit produces nothing. Each of these ships one `detector_tampering` alert (detector `auditd`) and
+re-arms once the condition clears:
+
+- `enabled` goes from 1 or 2 to 0 (`auditctl -e 0`: rules stay loaded, no records are produced);
+- `pid` goes from non-zero to 0 (no audit daemon is registered, so nothing is written to `audit.log`);
+- `lost` grows (the kernel dropped records because its backlog was full), at most one alert per 5 minutes, naming
+  the growth since the previous alert. The first reading is the baseline and a lower reading (a reset, a reboot)
+  is a new baseline.
+
+A state never seen healthy is not tampering (audit that was never enabled, no daemon ever registered), and an
+`auditctl -s` that fails is "unknown", never an alert, the same rule as for the rule check. `auditctl -s` talks to
+the kernel over the same NETLINK_AUDIT socket as `auditctl -l`.
+
+Kernel audit backlog and failure mode are host-wide settings, deliberately not in
+`packaging/audit-rules/61-cerberus-vsock.rules`. Because the rule logs every `connect()` on the host, size them for
+that load: `-b <n>` is the number of records the kernel buffers before it must drop (raise it well above a
+minimal rules file's value on busy hosts; the `backlog` / `backlog_limit` pair in `auditctl -s` shows the
+headroom, and `lost` above is what overflow looks like), and `-f` is what the kernel does when it cannot queue a
+record: `0` silent, `1` print to the kernel log and carry on, `2` panic. `-f 1` keeps the host up but loses records
+(alerted on by `lost`); `-f 2` makes a flood fail closed for the host, which may be worth it on a host whose only job
+is signing, and is a deliberate availability trade-off. Put them in a rules file that loads first (for example
+`10-base-config.rules`) or in `audit.rules`; the same `-b`/`-f` lines in a file loaded after other rules still apply
+but are easy to overlook.
+
 An opportunistic or semi-automated attacker (a compromised dependency, an SSRF-to-RCE chain) is far less likely
 to know to disable a bespoke, non-obvious watcher than to just run their exploit — so this meaningfully raises
 the bar even though it cannot stop a fully-informed, patient human attacker.

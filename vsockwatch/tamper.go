@@ -2,9 +2,11 @@ package vsockwatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +38,74 @@ var listAuditRules = func(ctx context.Context) ([]string, error) {
 	return strings.Split(string(out), "\n"), nil
 }
 
+// AuditStatus is the part of `auditctl -s` the tamper check reads.
+type AuditStatus struct {
+	// Enabled is the kernel audit switch: 0 off, 1 on, 2 on and immutable
+	// (changing it needs a reboot).
+	Enabled uint64
+	// PID is the pid of the registered audit daemon; 0 means none, so records
+	// go to the kernel log (or are dropped), not to audit.log.
+	PID uint64
+	// Lost counts records the kernel dropped (backlog full), since boot or the
+	// last `auditctl --reset-lost`.
+	Lost         uint64
+	Backlog      uint64
+	BacklogLimit uint64
+}
+
+// auditStatus runs `auditctl -s`. Declared as a var for the same reason as
+// listAuditRules.
+var auditStatus = func(ctx context.Context) (AuditStatus, error) {
+	out, err := exec.CommandContext(ctx, "auditctl", "-s").Output()
+	if err != nil {
+		return AuditStatus{}, fmt.Errorf("vsockwatch: auditctl -s: %w", err)
+	}
+	return parseAuditStatus(string(out))
+}
+
+// parseAuditStatus parses `auditctl -s` output: one `key value...` pair per
+// line (e.g. `enabled 1`, `pid 877`, `lost 0`, `backlog_limit 8192`, and
+// `loginuid_immutable 0 unlocked`, whose first value is the number). Unknown
+// keys are ignored; enabled, pid and lost are required, since a status that
+// lacks them says nothing about tampering.
+func parseAuditStatus(out string) (AuditStatus, error) {
+	var st AuditStatus
+	seen := make(map[string]bool)
+	for line := range strings.Lines(out) {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		var dst *uint64
+		switch fields[0] {
+		case "enabled":
+			dst = &st.Enabled
+		case "pid":
+			dst = &st.PID
+		case "lost":
+			dst = &st.Lost
+		case "backlog":
+			dst = &st.Backlog
+		case "backlog_limit":
+			dst = &st.BacklogLimit
+		default:
+			continue
+		}
+		v, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return AuditStatus{}, fmt.Errorf("vsockwatch: auditctl -s: bad %s value %q", fields[0], fields[1])
+		}
+		*dst = v
+		seen[fields[0]] = true
+	}
+	for _, k := range []string{"enabled", "pid", "lost"} {
+		if !seen[k] {
+			return AuditStatus{}, errors.New("vsockwatch: auditctl -s: no " + k + " line in output")
+		}
+	}
+	return st, nil
+}
+
 // AuditRulePresent reports whether any auditctl rule carries AuditRuleKey.
 func AuditRulePresent(ctx context.Context) (bool, error) {
 	lines, err := listAuditRules(ctx)
@@ -50,20 +120,43 @@ func AuditRulePresent(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// TamperWatch periodically confirms the auditd rule is still installed,
-// shipping a KindDetectorTamper alert (detector=SourceAuditd) the first time
-// it observes the rule having disappeared after having previously observed
-// it present. It intentionally does not alert if the rule was never observed
-// present in the first place (e.g. auditd isn't installed on this host at
-// all, or this watcher started before the rule was installed) — that's a
-// deployment gap to catch at rollout time (docs/vsock-connect-detection.md
-// §6 testing plan), not an in-flight tampering event.
+// TamperWatch periodically checks that audit-based detection is still
+// working, shipping a KindDetectorTamper alert (detector=SourceAuditd) for
+// each of:
+//
+//   - the auditd rule having disappeared after having been observed present;
+//   - the kernel audit switch going from on (1, 2) to off (0): `auditctl -e 0`
+//     leaves the rules listed but stops all records;
+//   - the registered audit daemon going away (`pid` from non-zero to 0): the
+//     rules still match but nothing is written to the log;
+//   - the kernel's lost-record counter growing (records dropped because the
+//     backlog filled), at most one alert per auditLostAlertInterval.
+//
+// Each transition alerts once and re-arms when the condition clears. It
+// intentionally does not alert for a state it never saw healthy (e.g. auditd
+// isn't installed on this host at all, or this watcher started before the rule
+// was installed) — that's a deployment gap to catch at rollout time
+// (docs/vsock-connect-detection.md §6 testing plan), not an in-flight
+// tampering event. A failing auditctl is "unknown", never tampering.
 type TamperWatch struct {
 	Shipper  Shipper
 	Interval time.Duration
 
+	// now is the clock for the lost-record rate limit; nil means time.Now.
+	now func() time.Time
+
 	everPresent bool
+
+	enabledArmed bool // the audit switch was observed on
+	pidArmed     bool // an audit daemon was observed registered
+
+	lostSeen      bool   // lostBaseline is valid
+	lostBaseline  uint64 // counter value as of the last alert (or the first/lowest reading)
+	lastLostAlert time.Time
 }
+
+// auditLostAlertInterval is the minimum spacing of lost-record alerts.
+const auditLostAlertInterval = 5 * time.Minute
 
 // RunAuditRuleCheck blocks, checking on Interval until ctx is canceled. A
 // check failure (e.g. auditctl not installed) is treated as "unknown", not
@@ -81,25 +174,88 @@ func (t *TamperWatch) RunAuditRuleCheck(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			present, err := AuditRulePresent(ctx)
-			if err != nil {
-				continue // auditctl unavailable/erroring; not evidence of tampering
-			}
-			if present {
-				t.everPresent = true
-				continue
-			}
-			if t.everPresent && t.Shipper != nil {
-				if err := t.Shipper.Ship(ctx, NewTamperAlert(SourceAuditd,
-					fmt.Sprintf("auditctl rule with key=%s is no longer present (was present at a prior check)", AuditRuleKey))); err != nil {
-					slog.Error("vsockwatch.ship.failed", "detector", SourceAuditd, "error", err)
-				}
-				// Only alert once per disappearance, not on every tick,
-				// so a sustained outage doesn't spam the alert channel.
-				// Re-arms once the rule is observed present again.
-				t.everPresent = false
-			}
+			t.check(ctx)
 		}
+	}
+}
+
+// check runs one round of every tamper check.
+func (t *TamperWatch) check(ctx context.Context) {
+	t.checkRule(ctx)
+	t.checkStatus(ctx)
+}
+
+func (t *TamperWatch) clock() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+// checkStatus reads `auditctl -s` and alerts on the transitions described on
+// TamperWatch. A failing auditctl changes nothing.
+func (t *TamperWatch) checkStatus(ctx context.Context) {
+	st, err := auditStatus(ctx)
+	if err != nil {
+		return
+	}
+
+	if st.Enabled != 0 {
+		t.enabledArmed = true
+	} else if t.enabledArmed {
+		t.enabledArmed = false
+		t.ship(ctx, "the kernel audit switch was turned off (auditctl -e 0): the rules are still listed but no records are produced")
+	}
+
+	if st.PID != 0 {
+		t.pidArmed = true
+	} else if t.pidArmed {
+		t.pidArmed = false
+		t.ship(ctx, "the audit daemon is no longer registered with the kernel (audit pid 0): nothing is being written to the audit log")
+	}
+
+	switch {
+	case !t.lostSeen || st.Lost < t.lostBaseline:
+		// First reading, or the counter was reset (auditctl --reset-lost,
+		// reboot): a new baseline, not evidence of loss.
+		t.lostSeen, t.lostBaseline = true, st.Lost
+	case st.Lost > t.lostBaseline:
+		now := t.clock()
+		if !t.lastLostAlert.IsZero() && now.Sub(t.lastLostAlert) < auditLostAlertInterval {
+			return // rate limited; the baseline stays, so the next alert reports the whole growth
+		}
+		delta := st.Lost - t.lostBaseline
+		t.lostBaseline, t.lastLostAlert = st.Lost, now
+		t.ship(ctx, fmt.Sprintf("the kernel dropped %d audit records since the last report (lost=%d, backlog=%d of %d): "+
+			"vsock connects in that window may be unobserved; see docs/vsock-connect-detection.md on -b and -f",
+			delta, st.Lost, st.Backlog, st.BacklogLimit))
+	}
+}
+
+func (t *TamperWatch) checkRule(ctx context.Context) {
+	present, err := AuditRulePresent(ctx)
+	if err != nil {
+		return // auditctl unavailable/erroring; not evidence of tampering
+	}
+	if present {
+		t.everPresent = true
+		return
+	}
+	if t.everPresent {
+		// Only alert once per disappearance, not on every tick, so a
+		// sustained outage doesn't spam the alert channel. Re-arms once the
+		// rule is observed present again.
+		t.everPresent = false
+		t.ship(ctx, fmt.Sprintf("auditctl rule with key=%s is no longer present (was present at a prior check)", AuditRuleKey))
+	}
+}
+
+func (t *TamperWatch) ship(ctx context.Context, reason string) {
+	if t.Shipper == nil {
+		return
+	}
+	if err := t.Shipper.Ship(ctx, NewTamperAlert(SourceAuditd, reason)); err != nil {
+		slog.Error("vsockwatch.ship.failed", "detector", SourceAuditd, "error", err)
 	}
 }
 
