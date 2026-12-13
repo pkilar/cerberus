@@ -508,8 +508,8 @@ When installed via RPM, files are placed at standard FHS paths:
 2. Place the Kerberos keytab:
    ```bash
    sudo cp krb5.keytab /etc/cerberus/krb5.keytab
-   sudo chown root:cerberus /etc/cerberus/krb5.keytab
-   sudo chmod 640 /etc/cerberus/krb5.keytab
+   sudo chown cerberus:cerberus /etc/cerberus/krb5.keytab
+   sudo chmod 600 /etc/cerberus/krb5.keytab
    ```
 3. Place TLS certificate and key (update paths in `config.yaml`).
 4. **Place the EIF** at `/usr/share/cerberus/ssh-cert-signer.eif`. *Skip this step if you installed the optional `cerberus-signer-eif` package — it already put the EIF there.* Otherwise build (or copy) the EIF, **renaming on copy** to `ssh-cert-signer.eif`. The RPM is per-architecture, so only one EIF arch is ever valid for a given host — the sysconfig points at a single arch-less path:
@@ -1197,7 +1197,7 @@ There is no longer a VSOCK KMS proxy. The host calls `kms:Decrypt` directly over
 | Service won't start after RPM install       | Missing config.yaml                                                                                                       | Copy `/usr/share/cerberus/config.yaml.example` to `/etc/cerberus/config.yaml` and edit it                                  |
 | `run-enclave.sh: EIF file not found`        | EIF not placed at `/usr/share/cerberus/ssh-cert-signer.eif` (the default RPM does not ship it — it bakes in the encrypted CA key) | Copy and rename the matching arch's EIF: `sudo cp ssh-cert-signer-amd64.eif /usr/share/cerberus/ssh-cert-signer.eif` — or install the optional `cerberus-signer-eif` package |
 | `refusing to generate a new CA key … already exists` | `make encrypt-ca-key` guards against clobbering existing CA key material (`ca_key`/`ca_key.pub`/`ca_key.enc`) | Intended for a deliberate rotation only. Remove the old material first: `make -C ssh-cert-signer clean-ca-key`, then re-run |
-| Permission denied on keytab                 | Wrong ownership                                                                                                           | `sudo chown root:cerberus /etc/cerberus/krb5.keytab && sudo chmod 640 /etc/cerberus/krb5.keytab`                     |
+| Permission denied on keytab                 | Not owned by `cerberus`                                                                                                   | `sudo chown cerberus:cerberus /etc/cerberus/krb5.keytab && sudo chmod 600 /etc/cerberus/krb5.keytab`                     |
 
 ### Diagnostic Commands
 

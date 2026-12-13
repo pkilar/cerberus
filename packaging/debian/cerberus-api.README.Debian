@@ -8,7 +8,9 @@ AWS Nitro-enabled EC2 host running the cerberus-signer enclave). To bring it up:
        cp /usr/share/cerberus/config.yaml.example /etc/cerberus/config.yaml
        chown root:cerberus /etc/cerberus/config.yaml
        chmod 0640 /etc/cerberus/config.yaml
-  2. Install the Kerberos keytab referenced by keytab_path (mode 0600 or 0400).
+  2. Install the Kerberos keytab referenced by keytab_path, owned by the cerberus
+     user (chown cerberus:cerberus; mode 0600 or 0400). The API refuses to start
+     on a keytab with any group or other permission bit.
   3. Review /etc/default/cerberus-api (AWS_REGION, CONFIG_PATH, ...).
   4. Enable and start:
        systemctl enable --now cerberus-api
