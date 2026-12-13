@@ -1133,6 +1133,12 @@ func (c *Config) validateOAuth() error {
 	if !u.IsAbs() || u.Host == "" {
 		return fmt.Errorf("oauth issuer %q must be an absolute URL (e.g. https://idp.example.com)", o.Issuer)
 	}
+	// Discovery and the JWKS carry the keys that authenticate every bearer token,
+	// so a cleartext issuer lets a network attacker mint their own. http is kept
+	// only for a loopback IdP (local development); Warnings still flags that.
+	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname())) {
+		return fmt.Errorf("oauth.issuer %q must use https (http is accepted only for localhost or a loopback address)", o.Issuer)
+	}
 	if len(o.Audiences) == 0 {
 		return fmt.Errorf("oauth is enabled but has no audiences; list the token audience(s) that identify this service")
 	}
