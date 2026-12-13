@@ -267,6 +267,21 @@ func TestDetectorHealth_AllHealthy(t *testing.T) {
 			t.Fatal("allHealthy() = true after the auditd detector stopped")
 		}
 	})
+	t.Run("auditd running but behind its log", func(t *testing.T) {
+		behind := false
+		h := &detectorHealth{ebpfUsed: true, auditHealthy: func() bool { return !behind }}
+		if !h.allHealthy() {
+			t.Fatal("allHealthy() = false while the audit detector is keeping up")
+		}
+		behind = true
+		if h.allHealthy() {
+			t.Fatal("allHealthy() = true while the audit detector is behind its log")
+		}
+		behind = false
+		if !h.allHealthy() {
+			t.Fatal("allHealthy() did not recover once the audit detector caught up")
+		}
+	})
 	t.Run("eBPF disabled by config is not a lost detector", func(t *testing.T) {
 		h := &detectorHealth{ebpfUsed: false}
 		if !h.allHealthy() {

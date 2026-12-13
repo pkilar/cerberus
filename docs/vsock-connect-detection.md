@@ -151,6 +151,15 @@ A `connect()` to `(CID=16, port=5000)` is **expected** iff all of:
   enclave connect — including the legitimate one — alerts, which is the intent: a misconfiguration must not
   silently remove the strongest identity signal.
 
+**A package upgrade replaces the binary under a running API.** The kernel then reports the process's exe as
+`/usr/bin/ssh-cert-api (deleted)` (`/proc/<pid>/exe`, and auditd's `exe=` field). `Classify` accepts exactly that
+string — the configured path plus ` (deleted)` — as "expected path, file replaced on disk": the uid and cgroup
+checks still run unchanged (a wrong uid is still `Anomalous`), and where the event would otherwise be `Expected` it
+is `Indeterminate` with a reason saying the binary was replaced and the service should be restarted. The
+legitimate API therefore alerts once per connect until it is restarted onto the new binary, but is never
+`Blockworthy`, so `--block` cannot `SIGKILL` the signing API during an upgrade. No other path ending in
+` (deleted)` matches, and no prefix or suffix matching is added.
+
 Anything else connecting to `CID 16, port 5000` is an **anomaly** → alert at `critical` severity immediately.
 
 `Allowlist.Slice` defaults to `system.slice` (pre-dating the dedicated-slice packaging change below), but
@@ -221,6 +230,41 @@ which the bounded retry above now resolves in the common case without changing t
    a hostile process can't inject formatting or break the alert message.
 5. *(Phase 2, not in this design):* snapshot `/proc/<pid>/maps`, open FDs, and cmdline on anomaly detection for
    forensics. Adds complexity and its own risk surface; flagged as a follow-up, not required for v1.
+
+**Audit-path behaviour under load and rotation** (`vsockwatch/audit.go`). Every `connect()` on the host is audited,
+so a hostile local process can produce records faster than they are parsed; the watcher is built so that doing so
+does not blind it:
+
+- *Bounded correlation.* Only `SYSCALL` and `SOCKADDR` records are paired; other record types (`PROCTITLE`, `EOE`,
+  ...) never touch the pending map. Unpaired entries expire after 10 s, in arrival order (amortized O(1) per
+  record), and the map is capped at 16384 entries with **oldest-first** eviction, so the newest record, which a
+  real connect's adjacent `SYSCALL`/`SOCKADDR` pair needs, is never the one refused. Evictions are logged as
+  `vsockwatch.audit.pending_overflow` at most once a minute.
+- *Prompt shutdown.* The read loop checks the context at least every 256 lines, so a large backlog cannot delay a
+  stop.
+- *No skipped rotation.* When `audit.log` is replaced, the watcher first reads whatever auditd appended
+  to the file it was tailing between its last read and the rename (the open descriptor still reads that inode),
+  then the numbered rotations (`audit.log.<n>`, `.1` newest) written after that file, oldest first, then reopens
+  `audit.log` from its start. Which rotations are newer follows from their numbers, not their modification times
+  (a clock stepped backwards makes those lie), and all of them are opened before any is read, so a further
+  rotation while one is being read cannot swap a listed file for another. Files older than the one it was tailing
+  are never re-read (stale alerts, stale kills). If numbered files exist but the file it was tailing is not among
+  them, or a listed rotation cannot be opened, records may have been lost (`num_logs` too small, logs removed, or
+  rotation faster than the watcher can follow): `vsockwatch.audit.rotation_gap` is logged and one
+  `detector_tampering` alert ships. Raise `num_logs` in `auditd.conf` if a flood can outrun rotation on your hosts.
+- *`name_format`.* With `name_format = hostname|fqd|numeric|user` in `auditd.conf`, auditd leads every line with
+  `node=<name> `; the parser skips exactly one such token before `type=` (a line with `node=` but no `type=` is
+  still rejected). *Unreadable log is loud.* The watcher counts consecutive non-blank lines that fail to parse;
+  at 50 in a row it logs `vsockwatch.audit.unparseable` (Error, with the first 40 bytes of the first offending
+  line, quoted), ships one `detector_tampering` alert and `Healthy()` turns false, so the heartbeat (§4.4) is
+  withheld. This is what a log in an unsupported format (or the wrong file) looks like; the first line that
+  parses logs `vsockwatch.audit.parse_recovered` and clears it.
+- *Event time and lag.* An audit event carries the time auditd stamped on the record (`msg=audit(<sec>.<ms>:...)`),
+  not the time it was processed. The watcher tracks how far behind that stamp it is; beyond 30 s it logs
+  `vsockwatch.audit.lagging`, ships one `detector_tampering` alert, and `AuditWatcher.Healthy()` turns false, which
+  withholds the heartbeat (§4.4) until the watcher has caught up (`vsockwatch.audit.caught_up`). A detector that is
+  minutes behind is therefore visible to the external dead-man's switch, and the reactive kill (§4.5) knows how old
+  the event is.
 
 ### 4.3 Deployment
 
@@ -301,8 +345,21 @@ is deliberately **not** the same thing as prevention:
   whether the *connecting* process's identity actually mismatches. Treating Indeterminate as block-worthy would
   risk `SIGKILL`-ing the legitimate `ssh-cert-api` process on a transient hiccup — a materially worse outcome
   than the noisy-but-safe alert Indeterminate already produces. (See `Verdict.Blockworthy()` in `event.go`.)
-- PID reuse between observation and the kill is a known, small residual risk (Linux avoids fast PID reuse but
-  doesn't guarantee it), inherent to any PID-based response.
+- A pid is not an identity, and a detector that is behind (§4.2) can hand the blocker an old event whose pid now
+  belongs to an unrelated process. Before signalling, `ProcessKiller.Block` therefore (1) opens a handle on the pid
+  (`os.FindProcess`, which on Linux opens a pidfd and signals with `pidfd_send_signal(2)`, so the signal can only
+  reach the process the handle was opened on), (2) reads that process's start time from `/proc/<pid>/stat` field
+  22 (parsed after the last `)`, since comm may contain spaces and parentheses) plus `btime` from `/proc/stat`
+  (USER_HZ = 100), and (3) refuses, without signalling, if the process started more than 100 ms after the event's
+  time, if the start time cannot be read, or if the event has no time. The auditd path stamps the record's own
+  time; the eBPF paths stamp the time they decode the ring-buffer record. The 100 ms allowance exists because the
+  kernel stamps an audit record from its coarse clock, up to one timer tick behind; every other error runs the
+  safe way (`btime` and the tick count are both rounded down, so the computed start is never later than the real
+  one). Residual risk: on a kernel without pidfd support the standard library falls back to a bare pid, leaving
+  only the start-time check; a pid reused by a process that started within about a second of the event (the
+  allowance plus `btime`'s one-second resolution), or (eBPF) during ring-buffer latency, is not distinguished;
+  and a wall-clock step between the event and the check can make the comparison refuse a kill or, stepping
+  backwards, allow one it should not.
 - Requires `CAP_KILL` (packaged unconditionally in `cerberus-vsock-watch.service`, alongside the other
   capabilities in §4.3) since `cerberus-audit` runs as a different account than the process being killed.
 - Wired independently into both detectors (`AuditWatcher.Blocker`, `ebpf.Watcher.Blocker`) so either one can

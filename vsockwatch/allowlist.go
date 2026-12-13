@@ -85,6 +85,10 @@ type Allowlist struct {
 	cgLookupFailing bool
 }
 
+// deletedExeSuffix is what the kernel appends to the /proc/<pid>/exe link (and
+// auditd to its exe= field) for a process whose binary was unlinked or replaced.
+const deletedExeSuffix = " (deleted)"
+
 // DefaultCacheTTL bounds how long a resolved uid/cgroup is trusted before
 // re-resolving, so a service-account change or unit reinstall is picked up
 // without restarting the watcher.
@@ -152,8 +156,26 @@ func (a *Allowlist) Classify(ev Event) Classification {
 	if ev.Exe == "" {
 		return Classification{Verdict: Indeterminate, Reason: "process exe could not be resolved (already exited?)"}
 	}
-	if ev.Exe != a.ExePath {
+	// After a package replaces the binary, a still-running process's
+	// /proc/<pid>/exe (and auditd's exe= field) reads "<path> (deleted)". That
+	// exact string is the expected path with the file replaced on disk: it
+	// passes the exe comparison, the uid and cgroup checks below still run
+	// unchanged, and a match is reported as Indeterminate (alert, never
+	// Blockworthy) instead of Expected, so the upgrade is visible but cannot get
+	// the legitimate API killed. Nothing else about exe matching loosens: no
+	// prefix or suffix matching beyond this one string.
+	replaced := a.ExePath != "" && ev.Exe == a.ExePath+deletedExeSuffix
+	if ev.Exe != a.ExePath && !replaced {
 		return Classification{Verdict: Anomalous, Reason: fmt.Sprintf("exe %q != expected %q", ev.Exe, a.ExePath)}
+	}
+	// expected is the verdict for an event that matched every check.
+	expected := func(reason string) Classification {
+		if replaced {
+			return Classification{Verdict: Indeterminate, Reason: fmt.Sprintf(
+				"binary %q was replaced on disk (exe reads %q); uid/cgroup otherwise match -- restart the service to run the new binary",
+				a.ExePath, ev.Exe)}
+		}
+		return Classification{Verdict: Expected, Reason: reason}
 	}
 
 	uid, err := a.uid()
@@ -221,7 +243,7 @@ func (a *Allowlist) Classify(ev Event) Classification {
 				}
 			}
 			if matched {
-				return Classification{Verdict: Expected, Reason: "matches exe/uid/cgroup"}
+				return expected("matches exe/uid/cgroup")
 			}
 			// The retry budget above is generous but not unbounded, and
 			// can't guarantee it always wins the settling race. exe and uid
@@ -241,7 +263,7 @@ func (a *Allowlist) Classify(ev Event) Classification {
 	if evCG != 0 {
 		suffix = "/cgroup"
 	}
-	return Classification{Verdict: Expected, Reason: "matches exe/uid" + suffix}
+	return expected("matches exe/uid" + suffix)
 }
 
 // noteCgroupLookup logs the expected-cgroup lookup's health on state CHANGES

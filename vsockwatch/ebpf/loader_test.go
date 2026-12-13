@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"testing"
+	"time"
 
 	cilium "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -100,9 +101,14 @@ func TestDecodeEvent_MatchesCStructLayout(t *testing.T) {
 	binary.NativeEndian.PutUint64(raw[16:24], 555) // cgroup_id
 	copy(raw[24:40], "evil\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 
+	before := time.Now()
 	ev, err := decodeEvent(raw)
 	if err != nil {
 		t.Fatalf("decodeEvent: %v", err)
+	}
+	// ProcessKiller.Block refuses an event with no time.
+	if ev.Time.Before(before) || ev.Time.After(time.Now()) {
+		t.Errorf("Time = %v, want the decode time (between %v and now)", ev.Time, before)
 	}
 	if ev.PID != 4242 {
 		t.Errorf("PID = %d, want 4242", ev.PID)

@@ -588,3 +588,106 @@ func TestParseProcCgroupV2(t *testing.T) {
 		})
 	}
 }
+
+// deletedExe is what /proc/<pid>/exe (and auditd's exe= field) reads for a
+// process whose binary was replaced on disk, e.g. by a package upgrade.
+const deletedExe = "/usr/bin/ssh-cert-api (deleted)"
+
+// TestClassify_ReplacedBinary: after a package upgrade the still-running API's
+// exe reads "<path> (deleted)". That is the expected path with the file replaced
+// on disk, so it passes the exe comparison -- but never as a clean Expected, and
+// the uid and cgroup checks still run unchanged.
+func TestClassify_ReplacedBinary(t *testing.T) {
+	origAttempts, origInterval := cgroupRevalidateAttempts, cgroupRevalidateInterval
+	cgroupRevalidateAttempts, cgroupRevalidateInterval = 2, time.Millisecond
+	defer func() { cgroupRevalidateAttempts, cgroupRevalidateInterval = origAttempts, origInterval }()
+
+	tests := []struct {
+		name string
+		ev   func() Event
+		a    *Allowlist
+		want Verdict
+		hint string
+	}{
+		{
+			"ebpf: right uid and cgroup is Indeterminate",
+			func() Event { ev := ebpfCgroupEvent(777); ev.Exe = deletedExe; return ev },
+			testAllowlist(999, nil, 777, nil), Indeterminate, "replaced",
+		},
+		{
+			"auditd: right uid and cgroup is Indeterminate",
+			func() Event { ev := auditEvent(); ev.Exe = deletedExe; return ev },
+			auditCgroupAllowlist("/system.slice/cerberus-api.service", nil, 0), Indeterminate, "replaced",
+		},
+		{
+			"no cgroup id (check skipped) is Indeterminate",
+			func() Event { ev := baseEvent(); ev.Exe = deletedExe; return ev },
+			testAllowlist(999, nil, 0, errors.New("no cgroup")), Indeterminate, "replaced",
+		},
+		{
+			"wrong uid stays Anomalous",
+			func() Event { ev := ebpfCgroupEvent(777); ev.Exe = deletedExe; ev.UID = 0; return ev },
+			testAllowlist(999, nil, 777, nil), Anomalous, "uid",
+		},
+		{
+			"wrong cgroup stays Indeterminate on the cgroup reason",
+			func() Event { ev := ebpfCgroupEvent(111); ev.Exe = deletedExe; return ev },
+			testAllowlist(999, nil, 777, nil), Indeterminate, "cgroup id 111",
+		},
+		{
+			"a different path ending in (deleted) is Anomalous",
+			func() Event { ev := ebpfCgroupEvent(777); ev.Exe = "/tmp/evil (deleted)"; return ev },
+			testAllowlist(999, nil, 777, nil), Anomalous, "exe",
+		},
+		{
+			"the expected path plus extra suffix text is Anomalous",
+			func() Event { ev := ebpfCgroupEvent(777); ev.Exe = "/usr/bin/ssh-cert-api (deleted) x"; return ev },
+			testAllowlist(999, nil, 777, nil), Anomalous, "exe",
+		},
+		{
+			"a path that merely starts with the expected path is Anomalous",
+			func() Event { ev := ebpfCgroupEvent(777); ev.Exe = "/usr/bin/ssh-cert-api-evil (deleted)"; return ev },
+			testAllowlist(999, nil, 777, nil), Anomalous, "exe",
+		},
+		{
+			"the plain path is still Expected",
+			func() Event { return ebpfCgroupEvent(777) },
+			testAllowlist(999, nil, 777, nil), Expected, "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cls := tt.a.Classify(tt.ev())
+			if cls.Verdict != tt.want {
+				t.Fatalf("Verdict = %v (%s), want %v", cls.Verdict, cls.Reason, tt.want)
+			}
+			if tt.want != Anomalous && cls.Verdict.Blockworthy() {
+				t.Errorf("Verdict %v must not be Blockworthy", cls.Verdict)
+			}
+			if !strings.Contains(cls.Reason, tt.hint) {
+				t.Errorf("Reason = %q, want it to contain %q", cls.Reason, tt.hint)
+			}
+		})
+	}
+
+	t.Run("the replaced-binary reason says to restart the service", func(t *testing.T) {
+		ev := ebpfCgroupEvent(777)
+		ev.Exe = deletedExe
+		cls := testAllowlist(999, nil, 777, nil).Classify(ev)
+		if !strings.Contains(cls.Reason, "restart") {
+			t.Errorf("Reason = %q, want it to tell the operator to restart the service", cls.Reason)
+		}
+	})
+}
+
+// TestClassify_ReplacedBinary_NotEnclaveTargetStaysExpected: the replaced-binary
+// downgrade applies only to enclave-bound connects; other traffic never alerts.
+func TestClassify_ReplacedBinary_NotEnclaveTargetStaysExpected(t *testing.T) {
+	a := testAllowlist(999, nil, 777, nil)
+	ev := baseEvent()
+	ev.Exe = deletedExe
+	ev.Addr = VMAddr{CID: 99, Port: 1}
+	if cls := a.Classify(ev); cls.Verdict != Expected {
+		t.Fatalf("Verdict = %v (%s), want Expected for traffic not bound for the enclave", cls.Verdict, cls.Reason)
+	}
+}
