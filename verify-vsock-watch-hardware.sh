@@ -40,6 +40,43 @@ ASSUME_YES=0
 
 RESULTS=()   # "item_name:PASS|FAIL|SKIP"
 
+# Private scratch directory for everything this script writes (cerberus-stress
+# output, the cerberus-stress binary it builds). It runs as root, so a fixed
+# temporary-file name could be pre-created or symlinked by another local user and turn a
+# redirect into an overwrite of an arbitrary file. mktemp -d makes a fresh 0700
+# directory; the EXIT trap removes it, unless a check failed, in which case the
+# output files the error messages point at are kept.
+WORKDIR=""
+KEEP_WORKDIR=0
+
+cleanup_workdir() {
+    local status=$?
+    [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ] || return 0
+    # Keep the output when a check failed (the script exits nonzero) or asked for
+    # it; an interrupt (130/143) is not a result worth keeping files for.
+    if [ "$KEEP_WORKDIR" -eq 1 ] || { [ "$status" -ne 0 ] && [ "$status" -ne 130 ] && [ "$status" -ne 143 ]; }; then
+        if [ -n "$(ls -A "$WORKDIR/out" 2>/dev/null)" ]; then
+            rm -rf -- "${WORKDIR:?}/bin"
+            print_warning "kept the cerberus-stress output in $WORKDIR/out for inspection; remove $WORKDIR when done"
+            return 0
+        fi
+    fi
+    rm -rf -- "$WORKDIR"
+}
+
+make_workdir() {
+    WORKDIR="$(mktemp -d -t verify-vsock-watch.XXXXXXXXXX)" || {
+        print_error "could not create a private temporary directory"
+        exit 1
+    }
+    trap cleanup_workdir EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Output files: owner-only. The directory stays 0700 unless a binary has to be
+    # built into it (see find_stress_binary).
+    mkdir -m 0700 "$WORKDIR/out"
+}
+
 record() {
     RESULTS+=("$1:$2")
 }
@@ -65,8 +102,13 @@ find_stress_binary() {
     fi
     if command -v go >/dev/null 2>&1 && [ -f go.mod ] && [ -d cmd/cerberus-stress ]; then
         print_status "building cerberus-stress from source (cmd/cerberus-stress)..."
-        if go build -o /tmp/cerberus-stress-verify ./cmd/cerberus-stress; then
-            CERBERUS_STRESS_BIN=/tmp/cerberus-stress-verify
+        # STRESS_RUN_USER executes this binary, so the directory holding it must
+        # be searchable by that user: WORKDIR becomes 0711 (traversable, not
+        # listable, still writable only by root) and the binary sits in bin/,
+        # while the output files stay in the 0700 out/.
+        { [ -d "$WORKDIR/bin" ] || mkdir -m 0755 "$WORKDIR/bin"; } && chmod 0711 "$WORKDIR" || return 1
+        if go build -o "$WORKDIR/bin/cerberus-stress-verify" ./cmd/cerberus-stress; then
+            CERBERUS_STRESS_BIN="$WORKDIR/bin/cerberus-stress-verify"
             return 0
         fi
     fi
@@ -313,14 +355,14 @@ check_ebpf_live() {
     print_status "using cerberus-stress at $CERBERUS_STRESS_BIN to drive a real VSOCK connect(2) to CID=$ENCLAVE_CID port=$ENCLAVE_PORT"
     print_status "(cerberus-stress's own exe path is not /usr/bin/ssh-cert-api, so Allowlist.Classify marks it Anomalous by design -- no spoofing needed)"
     timeout 10 "$CERBERUS_STRESS_BIN" signer -transport vsock -target "${ENCLAVE_CID}:${ENCLAVE_PORT}" -requests 1 -timeout 3s \
-        >/tmp/cstress-verify.out 2>&1
+        >"$WORKDIR/out/cstress-verify.out" 2>&1
     sleep 1
 
     if journalctl -u cerberus-vsock-watch --since "-15 seconds" --no-pager 2>/dev/null | grep 'vsockwatch.alert' | grep -qi ebpf; then
         print_status "eBPF path emitted and classified a real anomalous event (item 3) -- inspect journalctl -u cerberus-vsock-watch for the pid/uid/comm fields"
         record ebpf_live_event PASS
     else
-        print_error "no eBPF-sourced anomaly alert observed within 15s -- check journalctl -u cerberus-vsock-watch and /tmp/cstress-verify.out (did the connect() actually happen? is /dev/vsock present?)"
+        print_error "no eBPF-sourced anomaly alert observed within 15s -- check journalctl -u cerberus-vsock-watch and $WORKDIR/out/cstress-verify.out (did the connect() actually happen? is /dev/vsock present?)"
         record ebpf_live_event FAIL
         return 1
     fi
@@ -359,7 +401,7 @@ check_api_restart_chaos() {
     # Match on the alert's exe= field specifically, not a bare substring
     # search for "ssh-cert-api" anywhere in the line: every anomaly alert's
     # "reason" text names the *expected* exe path too (e.g. `exe
-    # "/tmp/cerberus-stress-verify" != expected "/usr/bin/ssh-cert-api"`), so a
+    # "/path/to/cerberus-stress-verify" != expected "/usr/bin/ssh-cert-api"`), so a
     # bare substring grep also matches alerts about a COMPLETELY different
     # process (like the disposable cerberus-stress test client from an earlier
     # check) merely because ssh-cert-api's path is mentioned as the expectation.
@@ -661,7 +703,7 @@ check_lsm_monitor_dry_run() {
     print_status "using cerberus-stress at $CERBERUS_STRESS_BIN to drive a real VSOCK connect(2) to CID=$ENCLAVE_CID port=$ENCLAVE_PORT (outside ssh-cert-api's cgroup, so the LSM gate should flag it)"
     local stress_status
     timeout 10 "$CERBERUS_STRESS_BIN" signer -transport vsock -target "${ENCLAVE_CID}:${ENCLAVE_PORT}" -requests 1 -timeout 3s \
-        >/tmp/cstress-lsm-verify.out 2>&1
+        >"$WORKDIR/out/cstress-lsm-verify.out" 2>&1
     stress_status=$?
     sleep 1
 
@@ -672,7 +714,7 @@ check_lsm_monitor_dry_run() {
     systemctl start cerberus-vsock-watch.service 2>/dev/null
 
     if [ "$stress_status" -ne 0 ]; then
-        print_error "cerberus-stress's connect() FAILED (exit $stress_status) even though only --lsm-monitor (not --lsm-enforce) was active -- monitor mode must never deny; see /tmp/cstress-lsm-verify.out"
+        print_error "cerberus-stress's connect() FAILED (exit $stress_status) even though only --lsm-monitor (not --lsm-enforce) was active -- monitor mode must never deny; see $WORKDIR/out/cstress-lsm-verify.out"
         record lsm_monitor_dry_run FAIL
         return 1
     fi
@@ -714,10 +756,10 @@ check_lsm_enforce_denies() {
     print_warning "first confirming the same connect() succeeds with enforcement OFF, so a later nonzero exit can't be mistaken for an unrelated failure (timeout, enclave unreachable, stress binary misconfigured)"
     local baseline_status
     timeout 10 "$CERBERUS_STRESS_BIN" signer -transport vsock -target "${ENCLAVE_CID}:${ENCLAVE_PORT}" -requests 1 -timeout 3s \
-        >/tmp/cstress-lsm-enforce-baseline.out 2>&1
+        >"$WORKDIR/out/cstress-lsm-enforce-baseline.out" 2>&1
     baseline_status=$?
     if [ "$baseline_status" -ne 0 ]; then
-        print_error "baseline connect() FAILED (exit $baseline_status) with no enforcement active -- this check can't attribute a later failure to the LSM gate; see /tmp/cstress-lsm-enforce-baseline.out"
+        print_error "baseline connect() FAILED (exit $baseline_status) with no enforcement active -- this check can't attribute a later failure to the LSM gate; see $WORKDIR/out/cstress-lsm-enforce-baseline.out"
         record lsm_enforce_denies FAIL
         return 1
     fi
@@ -745,7 +787,7 @@ check_lsm_enforce_denies() {
     print_status "using cerberus-stress at $CERBERUS_STRESS_BIN to drive a real VSOCK connect(2) that should now be DENIED"
     local stress_status
     timeout 10 "$CERBERUS_STRESS_BIN" signer -transport vsock -target "${ENCLAVE_CID}:${ENCLAVE_PORT}" -requests 1 -timeout 3s \
-        >/tmp/cstress-lsm-enforce-verify.out 2>&1
+        >"$WORKDIR/out/cstress-lsm-enforce-verify.out" 2>&1
     stress_status=$?
     sleep 1
 
@@ -756,7 +798,7 @@ check_lsm_enforce_denies() {
     systemctl start cerberus-vsock-watch.service 2>/dev/null
 
     if [ "$stress_status" -eq 0 ]; then
-        print_error "cerberus-stress's connect() SUCCEEDED even with --lsm-enforce active -- the LSM gate did not deny it; see /tmp/cstress-lsm-enforce-verify.out and confirm CONFIG_BPF_LSM/lsm=bpf are actually active (the lsm-kernel-support check)"
+        print_error "cerberus-stress's connect() SUCCEEDED even with --lsm-enforce active -- the LSM gate did not deny it; see $WORKDIR/out/cstress-lsm-enforce-verify.out and confirm CONFIG_BPF_LSM/lsm=bpf are actually active (the lsm-kernel-support check)"
         record lsm_enforce_denies FAIL
         return 1
     fi
@@ -765,7 +807,7 @@ check_lsm_enforce_denies() {
     # it could just as easily be an unrelated timeout or client error. Require
     # a matching alert that names this exact attempt as an enforced denial.
     if ! echo "$lsm_alerts" | grep -q 'lsm_mode=enforce'; then
-        print_error "cerberus-stress's connect() failed (exit $stress_status) but no vsock_lsm_block alert with lsm_mode=enforce was observed -- the failure can't be attributed to the LSM gate (timeout? unrelated client error?); see /tmp/cstress-lsm-enforce-verify.out and journalctl -u cerberus-vsock-watch-lsm-verify"
+        print_error "cerberus-stress's connect() failed (exit $stress_status) but no vsock_lsm_block alert with lsm_mode=enforce was observed -- the failure can't be attributed to the LSM gate (timeout? unrelated client error?); see $WORKDIR/out/cstress-lsm-enforce-verify.out and journalctl -u cerberus-vsock-watch-lsm-verify"
         record lsm_enforce_denies FAIL
         return 1
     fi
@@ -845,10 +887,11 @@ check_lsm_restart_chaos() {
     # setup this script doesn't manage), so a failure here only warns.
     if find_stress_binary; then
         print_status "issuing a real signing request through the restarted cerberus-api to cross-check (a) above..."
-        if timeout 10 "$CERBERUS_STRESS_BIN" api -requests 1 -timeout 5s >/tmp/cstress-lsm-restart-verify.out 2>&1; then
+        if timeout 10 "$CERBERUS_STRESS_BIN" api -requests 1 -timeout 5s >"$WORKDIR/out/cstress-lsm-restart-verify.out" 2>&1; then
             print_status "signing request succeeded across the restart window"
         else
-            print_warning "signing request failed -- inspect /tmp/cstress-lsm-restart-verify.out; may be an unrelated cerberus-stress/API-auth setup issue rather than the LSM gate (cross-check against (a) above)"
+            KEEP_WORKDIR=1
+            print_warning "signing request failed -- inspect $WORKDIR/out/cstress-lsm-restart-verify.out; may be an unrelated cerberus-stress/API-auth setup issue rather than the LSM gate (cross-check against (a) above)"
         fi
     fi
 
@@ -911,6 +954,7 @@ main() {
     [ "${#targets[@]}" -eq 0 ] && targets=(all)
 
     require_root
+    make_workdir
 
     if [ "$ASSUME_YES" -ne 1 ]; then
         print_warning "This script stops/restarts cerberus-vsock-watch.service and cerberus-api.service, and temporarily removes a live auditd rule. Do not run against a host serving real signing traffic without understanding that."
