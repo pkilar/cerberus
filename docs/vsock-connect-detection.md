@@ -151,6 +151,15 @@ A `connect()` to `(CID=16, port=5000)` is **expected** iff all of:
   enclave connect — including the legitimate one — alerts, which is the intent: a misconfiguration must not
   silently remove the strongest identity signal.
 
+**A package upgrade replaces the binary under a running API.** The kernel then reports the process's exe as
+`/usr/bin/ssh-cert-api (deleted)` (`/proc/<pid>/exe`, and auditd's `exe=` field). `Classify` accepts exactly that
+string — the configured path plus ` (deleted)` — as "expected path, file replaced on disk": the uid and cgroup
+checks still run unchanged (a wrong uid is still `Anomalous`), and where the event would otherwise be `Expected` it
+is `Indeterminate` with a reason saying the binary was replaced and the service should be restarted. The
+legitimate API therefore alerts once per connect until it is restarted onto the new binary, but is never
+`Blockworthy`, so `--block` cannot `SIGKILL` the signing API during an upgrade. No other path ending in
+` (deleted)` matches, and no prefix or suffix matching is added.
+
 Anything else connecting to `CID 16, port 5000` is an **anomaly** → alert at `critical` severity immediately.
 
 `Allowlist.Slice` defaults to `system.slice` (pre-dating the dedicated-slice packaging change below), but
