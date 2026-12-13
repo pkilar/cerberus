@@ -329,13 +329,86 @@ test_extension_honoured_on_a_cached_certificate() {
     assert_stderr_contains "connecting as jsmith"
 }
 
+# The principal comes from the certificate, which the server issued, and ends up
+# in `-o User=`. A value that ssh or a user's ProxyCommand/Match exec template
+# would read as something other than a name aborts the connection: cssh does not
+# fall back to the name the user typed, and ssh is never run.
+test_unusable_login_names_abort() {
+    setup
+    n=0
+    for bad in '-oProxyCommand=x' 'a b' 'a;b' '$(id)' "$(printf 'a\tb')" '.alice' '@alice' 'a|b' 'a`id`' "a'b"; do
+        n=$((n + 1))
+        mint_cert "$SERVER_CERT" "$((200 + n))" "$bad" "$LOGIN_AS_EXT"
+        run_cssh --force root-ro@host
+        [ "$CSSH_RC" -ne 0 ] || fail "[$bad] cssh should have aborted"
+        [ -z "$(connect_args)" ] || fail "[$bad] ssh must not run: $(connect_args)"
+        assert_stderr_contains "not a usable login name"
+    done
+}
+
+# ssh-keygen -L prints a principal with a newline in it as two lines, which is
+# the same text as two principals: cssh sees several principals and leaves the
+# login name alone. Either way the value never reaches `-o User=`.
+test_newline_in_principal_is_never_a_login_name() {
+    setup
+    mint_cert "$SERVER_CERT" 210 "$(printf 'alice\n-oProxyCommand=x')" "$LOGIN_AS_EXT"
+    run_cssh --force root-ro@host
+    assert_no_user_override
+    case "$(connect_args)" in
+        *ProxyCommand*) fail "principal text reached ssh: $(connect_args)" ;;
+    esac
+}
+
+# The offending value is shown, but only after the terminal filter.
+test_unusable_login_name_is_printed_through_the_filter() {
+    setup
+    mint_cert "$SERVER_CERT" 211 "$(printf 'a\033[2Jb')" "$LOGIN_AS_EXT"
+    run_cssh --force root-ro@host
+    [ "$CSSH_RC" -ne 0 ] || fail "cssh should have aborted"
+    assert_stderr_contains "not a usable login name"
+    if LC_ALL=C grep -q "$(printf '\033')" "$SANDBOX/err"; then
+        fail "an escape byte reached stderr"
+    fi
+}
+
+test_ordinary_login_names_still_connect() {
+    setup
+    n=0
+    for good in alice alice.b-c_d alice@corp.example _svc 9lives; do
+        n=$((n + 1))
+        mint_cert "$SERVER_CERT" "$((220 + n))" "$good" "$LOGIN_AS_EXT"
+        run_cssh --force root-ro@host
+        assert_ok
+        assert_connected_as "$good"
+    done
+}
+
+# 255 characters is the longest accepted name.
+test_login_name_length_limit() {
+    setup
+    long=$(awk 'BEGIN { s = "a"; for (i = 1; i < 255; i++) s = s "b"; print s }')
+    mint_cert "$SERVER_CERT" 230 "$long" "$LOGIN_AS_EXT"
+    run_cssh --force root-ro@host
+    assert_ok
+    assert_connected_as "$long"
+    mint_cert "$SERVER_CERT" 231 "${long}b" "$LOGIN_AS_EXT"
+    run_cssh --force root-ro@host
+    [ "$CSSH_RC" -ne 0 ] || fail "a 256-character login name should abort"
+    [ -z "$(connect_args)" ] || fail "ssh must not run: $(connect_args)"
+}
+
 for _t in \
     test_extension_switches_the_login_name \
     test_without_the_extension_nothing_changes \
     test_multiple_principals_are_refused \
     test_no_notice_when_the_name_is_unchanged \
     test_sign_only_does_not_connect \
-    test_extension_honoured_on_a_cached_certificate
+    test_extension_honoured_on_a_cached_certificate \
+    test_unusable_login_names_abort \
+    test_newline_in_principal_is_never_a_login_name \
+    test_unusable_login_name_is_printed_through_the_filter \
+    test_ordinary_login_names_still_connect \
+    test_login_name_length_limit
 do
     TESTS_RUN=$((TESTS_RUN + 1))
     if ( SANDBOX=""; trap cssh_test_cleanup EXIT; "$_t" ); then
