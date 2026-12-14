@@ -736,9 +736,9 @@ check_lsm_monitor_dry_run() {
 
 # --- Item 10: --lsm-enforce actually denies a cgroup-mismatched connect() ---
 # With the LSM gate's cgroup check now pinning against a stable, dedicated
-# systemd slice (cerberus-api.slice, resolved once at startup), this check is
-# expected to pass reliably — a single disposable connect() outside the slice
-# is consistently denied.
+# systemd slice (cerberus-api.slice, resolved at startup and re-resolved if
+# the slice itself is recreated), this check is expected to pass reliably — a
+# single disposable connect() outside the slice is consistently denied.
 check_lsm_enforce_denies() {
     echo
     echo "=== 10. --lsm-enforce actually denies a cgroup-mismatched connect() ==="
@@ -825,10 +825,10 @@ check_lsm_enforce_denies() {
 # docs/vsock-connect-detection.md §4.6 (a transient --lsm-enforce unit denied
 # the legitimate, freshly-restarted ssh-cert-api on effectively every
 # restart). Now that the LSM gate's cgroup check pins against a stable,
-# dedicated systemd slice (resolved once at startup) instead of
-# ssh-cert-api's own ever-recreated cgroup, this is the check that PROVES
-# that race is closed -- it must pass before recommending --lsm-enforce for
-# real use.
+# dedicated systemd slice (resolved at startup, and re-resolved only if the
+# slice itself is recreated) instead of ssh-cert-api's own ever-recreated
+# cgroup, this is the check that PROVES that race is closed -- it must pass
+# before recommending --lsm-enforce for real use.
 check_lsm_restart_chaos() {
     echo
     echo "=== 11. Chaos test: cerberus-api.service restart under --lsm-enforce ==="

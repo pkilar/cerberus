@@ -1,3 +1,111 @@
+cerberus (0.19.0) unstable; urgency=medium
+
+  This release fixes the 30 findings of a second security review of the whole
+  codebase: 5 rated Must, 17 Should and 8 Consider. It also moves to Go 1.27.5
+  and updates dependencies. Minor rather than patch: code that runs inside the
+  enclave changed and the enclave image is built differently, so the EIF has to
+  be rebuilt and its PCR0 changes, and the API, the client and vsock-watch now
+  refuse several files, settings and requests that 0.18.1 accepted. Read the
+  upgrade notes before upgrading. The enclave protocol is unchanged, and no
+  configuration key was added or removed.
+
+  * Upgrade: rebuild the EIF from this release. Its PCR0 differs from that of
+    any earlier EIF: the enclave image's base is now pinned by digest
+    (amazonlinux 2023.12.20261204.0) and the signer is built static and
+    path-free (CGO_ENABLED=0, -trimpath, -buildvcs=false). Where the KMS key
+    policy is conditioned on PCR0, update it from the new
+    pcr-manifest-<arch>.json BEFORE the new EIF is deployed. A later base-image
+    update arrives as a Dependabot pull request, and merging one changes PCR0
+    again.
+  * Upgrade: cerberus-api refuses to start when the TLS private key has any
+    group or other permission bit, as it already did for the keytab. Give the
+    key to the service user with mode 0600 or 0400; root:cerberus 0640 is
+    refused.
+  * Upgrade: cerberus-api refuses to start with an oauth.issuer that is not
+    https (http is accepted only for localhost or a loopback address), and when
+    an https issuer's discovery document names a jwks_uri that is not https. A
+    redirect from https to http is never followed.
+  * Upgrade: cerberus-vsock-watch exits with status 2 at startup when
+    --webhook-url or --heartbeat-url (CERBERUS_VSOCK_WATCH_WEBHOOK_URL,
+    CERBERUS_VSOCK_WATCH_HEARTBEAT_URL) is not https, with the same loopback
+    exception. Redirects to cleartext are refused.
+  * Upgrade: cerberus-api.service is sandboxed further, the same way in all
+    three packagings: empty capability sets, a @system-service system-call
+    filter, PrivateDevices, restricted address families (AF_VSOCK stays
+    allowed), MemoryDenyWriteExecute and related directives. A listen port below
+    1024 now needs a drop-in that sets both AmbientCapabilities and
+    CapabilityBoundingSet to CAP_NET_BIND_SERVICE; the unit's comment shows it.
+    A drop-in that clears a directive restores the old behaviour for it.
+  * Upgrade: /sign accepts a public key of exactly one line: at most one line
+    ending, no leading or trailing blanks, no comment or junk lines around it.
+    cssh uploads only a file whose name ends in .pub and that holds one
+    public-key line.
+  * Upgrade: the renewal proof for an RSA key (cerberus-session) is now an
+    rsa-sha2-512 signature, never the SHA-1 ssh-rsa form. The remote 'logsh
+    extend' verifier, which is not part of this repository, must accept
+    rsa-sha2-512; if it accepts only ssh-rsa, renewals for RSA keys fail. ECDSA
+    keys are unaffected.
+  * Upgrade: /etc/cerberus becomes root:cerberus 0750 on Debian (was 0755) and
+    on Arch (was root:root), as it already is on RPM systems.
+  * Upgrade: strip_realms no longer strips the realm from a name whose user part
+    itself contains '@'; list such an identity in full in members:.
+    self_principal.deny and the rate limiter now match without regard to case.
+  * Upgrade: with OIDC, cached signing keys expire after 15 minutes. An IdP
+    outage longer than that rejects every bearer token until the keys can be
+    fetched again (oidc.jwks.stale, oidc.jwks.recovered).
+  * Go 1.27.5 in all three modules. It fixes four standard-library advisories
+    (GO-2026-7038, GO-2026-7049, GO-2026-7051, GO-2026-7052); the first, the
+    cost of decoding JSON, is reachable before authentication when OIDC is
+    enabled. The packaged builds fetch the toolchain as before.
+  * vsock-watch: a flood of connects can no longer blind the audit detector. Its
+    correlation table is bounded, it reads everything written before and during
+    a log rotation in order, and it reports when it falls behind, loses records
+    across a rotation or cannot parse the log (detector_tampering alerts; the
+    heartbeat is withheld meanwhile). Audit lines that start with node= are
+    parsed.
+  * vsock-watch: the reactive kill (--block) first checks, by its start time,
+    that the process is the one that made the connect, and refuses when it
+    cannot tell; the alert is still shipped. A running API whose binary was
+    replaced on disk is reported as indeterminate until cerberus-api restarts
+    and is never killed. Before, a package upgrade with --block on killed the
+    API.
+  * vsock-watch: alerts when audit is switched off, when the audit daemon goes
+    away and when the kernel drops audit records (read from auditctl -s). It
+    republishes the LSM gate's slice pin when cerberus-api.slice is recreated
+    (lsm_pin_refreshed alert), and keeps tamper and enforcement alerts in a
+    reserved queue that a flood of connect alerts cannot fill.
+  * API: an AP-REQ whose ticket has no service name is refused with 401 before
+    the Kerberos library indexes the empty name. The enclave is dialled with the
+    request's context, so a cancelled request stops waiting for the connection.
+  * cssh: every network call has a timeout and the device-flow timers are
+    clamped (the flow gives up after at most 30 minutes); UTF-8 encoded C1
+    control characters are stripped from server text; a login_as_issued
+    certificate whose principal is not a plain login name stops cssh before ssh
+    runs. cerberus-session checks the renewed certificate's CA signature and
+    validity before handing it on.
+  * Build and CI: workflow actions are pinned by commit SHA, govulncheck by
+    version and the packaging build images by digest (packaging/targets.tsv;
+    Dependabot does not read that file, and its header says how to refresh a
+    digest). packaging/build-in-container.sh forwards only the proxy variables
+    and GOPROXY into the build container. claude.yml runs only for the owner,
+    members and collaborators.
+  * Dependencies: golang.org/x/crypto v0.61.0 (with x/net v0.64.0 and x/sys
+    v0.51.0), aws-sdk-go-v2 v1.49.1, its config v1.33.30 and service/kms
+    v1.64.1, smithy-go v1.30.0 and go-oidc v3.22.0.
+  * Docs: docs/vsock-connect-detection.md says that the eBPF tracepoint sees no
+    32-bit connect() on x86-64 and what covers that case; docs/RUNBOOK.md gives
+    the keytab mode the API accepts (cerberus:cerberus 0600).
+    verify-vsock-watch-hardware.sh keeps its temporary files in a private
+    directory and keeps the output of a failed check.
+  * govulncheck reports no vulnerabilities in any module.
+  * Checked on a Nitro host: cerberus-api starts, cerberus-vsock-watch runs and
+    cssh obtains a certificate. Not yet verified there: the reactive kill's 100
+    ms start-time allowance, the LSM pin refresh, a real audit log rotation and
+    the auditctl -s checks. Also not verified: an RSA renewal against a remote
+    'logsh extend', and an install of the Arch package.
+
+ -- Paul Kilar <pkilar@gmail.com>  Mon, 14 Dec 2026 13:55:06 -0500
+
 cerberus (0.18.1) unstable; urgency=medium
 
   Fixes cerberus-api 0.18.0, which does not start. Only the API changed: the
