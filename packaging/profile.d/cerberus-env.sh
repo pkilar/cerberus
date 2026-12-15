@@ -16,6 +16,11 @@
 # that isn't already in the system trust store.
 #export CERBERUS_CACERT=/etc/pki/ca-trust/source/anchors/cerberus-ca.pem
 
+# Terminal title for cssh sessions (optional; unset leaves the title alone).
+# Literal text plus %r (login name on the remote host), %h (remote host name),
+# %n (host as typed), %u (local user name) and %% (a percent sign).
+#export CSSH_TITLE='crb: %r@%n'
+
 # ── OIDC authentication (optional) ────────────────────────────────────────────
 # For users without Kerberos. Set CSSH_AUTH=oidc to make cssh authenticate with
 # an OIDC identity provider via the device flow (or leave it unset and pass
