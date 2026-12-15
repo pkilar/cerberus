@@ -480,6 +480,52 @@ exit 0
 # Changelog
 # ---------------------------------------------------------------------------
 %changelog
+* Tue Dec 15 2026 Paul Kilar <pkilar@gmail.com> - 0.19.1-1
+- Adds an optional terminal title for cssh sessions. Only the client's shell
+  files changed (cssh.sh, and a commented example in cerberus-env.sh): the API,
+  the signer, vsock-watch, cerberus-session, the enclave protocol, the server
+  configuration and the Go toolchain (1.27.5) are as in 0.19.0.
+- cssh: with CSSH_TITLE set, cssh names the terminal after the session it opens.
+  The value is literal text plus tokens, lettered as in ssh_config(5): %%r the
+  login name on the remote host, %%h the remote host name (after any HostName in
+  ssh_config), %%n the host as typed, %%u the local user name and %%%% a percent
+  sign. CSSH_TITLE='crb: %%r@%%n' gives "crb: jsmith@web01". Until now a
+  terminal tab or tmux window that labels itself with the running program showed
+  "cerberus-session" for every host.
+- cssh: the title is off unless CSSH_TITLE is set, and it is written only when
+  stdout is a terminal: never to a pipe or a file, never for TERM=dumb or
+  TERM=linux, and never from --sign-only, which the renewal bridge runs while a
+  session owns the terminal. cssh saves the terminal's title first and restores
+  it when the session ends.
+- cssh: %%r is read after a login_as_issued certificate has set the login name,
+  so it names the account the session really opens. Control characters are
+  removed from the expanded title, so a HostName from ssh_config or a principal
+  from a certificate cannot carry an escape sequence into it. An unknown token
+  is reported and the session opens with the title left alone.
+- Limits, described in docs/cssh.md. Ctrl-C while the connection is still being
+  made can make the shell abandon cssh before it restores the title. A remote
+  shell prompt that sets the title replaces this one. tmux takes the title as
+  the pane title; its window name keeps following the running program unless
+  automatic-rename-format is pointed at the pane title, and the docs give that
+  line.
+- Upgrade: shells started after the upgrade get the new cssh; a shell that is
+  already open keeps the function it loaded. cerberus-env.sh gains a commented
+  CSSH_TITLE example. It is a configuration file, so where it was edited the
+  local copy stays (rpm writes cerberus-env.sh.rpmnew, pacman
+  cerberus-env.sh.pacnew, dpkg asks or keeps yours). CSSH_TITLE works either
+  way.
+- No enclave code changed, so an EIF built from 0.19.0 can stay deployed. The
+  signer binary carries the version string, so an EIF rebuilt from 0.19.1, or a
+  cerberus-signer-eif package built from it, has a new PCR0: update a
+  PCR0-conditioned KMS key policy first, as for any new EIF.
+- Tests: tests/cssh_title_test.sh runs cssh on a pseudo-terminal from script(1),
+  under bash and zsh, and is part of the CI cssh job.
+- govulncheck reports no vulnerabilities in any module.
+- Checked in tmux 3.8a, from interactive bash and zsh: the pane title follows
+  the session and the previous title returns afterwards. Not yet verified: a
+  session to a real host with CSSH_TITLE set (the tests use stand-in ssh and
+  cerberus-session programs), and terminals other than tmux. This release
+  verifies none of the checks that 0.19.0 lists as not yet verified.
 * Mon Dec 14 2026 Paul Kilar <pkilar@gmail.com> - 0.19.0-1
 - This release fixes the 30 findings of a second security review of the whole
   codebase: 5 rated Must, 17 Should and 8 Consider. It also moves to Go 1.27.5
