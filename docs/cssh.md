@@ -49,6 +49,7 @@ export CERBERUS_CACERT=/etc/pki/ca-trust/source/anchors/cerberus-ca.pem
 | `CSSH_PRINCIPALS`     | *(unset)*               | Comma-separated principals to request. If unset, `cssh` requests the destination's login user, resolved via `ssh -G` (falling back to your local login name). |
 | `CSSH_AUTOGEN`        | `1` (on)                | Auto-generate a passphraseless ECDSA P-384 keypair when the key is missing. Set `0`/`false`/`no`/`off` to disable and error instead. |
 | `CSSH_AUTH`           | `kerberos`              | Authentication method: `kerberos` (SPNEGO) or `oidc` (device flow). See [OIDC authentication](#oidc-authentication-device-flow). |
+| `CSSH_TITLE`          | *(unset)*               | Terminal title for the session, e.g. `crb: %r@%n`. Unset or empty leaves the title alone. See [Terminal title](#terminal-title). |
 
 ---
 
@@ -268,6 +269,59 @@ cssh --self --sign-only      # explicitly fetch your own cert; don't connect
   replaces static root SSH keys), and the issued cert only lets you into
   accounts the server maps to your principal (the account named after your
   uid, or an `AuthorizedPrincipalsFile` entry).
+
+---
+
+## Terminal title
+
+Set `CSSH_TITLE` to have `cssh` name the terminal after the session it opens:
+
+```sh
+export CSSH_TITLE='crb: %r@%n'    # cssh web01  ->  "crb: jsmith@web01"
+```
+
+The value is literal text plus tokens. The letters are the ones `ssh_config(5)`
+uses:
+
+| Token | Replaced by                                                            |
+| ----- | ---------------------------------------------------------------------- |
+| `%r`  | The login name on the remote host. With `login_as_issued` this is the certificate's principal, not the name you typed. |
+| `%h`  | The remote host name, after any `HostName` in your `ssh_config`.        |
+| `%n`  | The host as you typed it (the same as `%h` where your `ssh` does not report it). |
+| `%u`  | Your local user name.                                                  |
+| `%%`  | A percent sign.                                                        |
+
+- **Off by default.** With `CSSH_TITLE` unset or empty `cssh` writes nothing to
+  the terminal. Set it per user, or for everyone in
+  `/etc/profile.d/cerberus-env.sh`.
+- **Terminals only.** The title is set when stdout is a terminal, and never for
+  `TERM=dumb` or `TERM=linux`, so `cssh host cmd > file`, a pipe and
+  `--sign-only` are unaffected.
+- **Restored afterwards.** `cssh` saves the current title before setting its own
+  and restores it when the session ends (the xterm title stack). One exception:
+  press Ctrl-C while the connection is still being made and the shell can
+  abandon `cssh` before it gets to the restore. The title then stays until
+  something sets it again, such as a shell prompt that sets titles.
+- **Unknown tokens.** Any other `%x`, or a `%` at the very end, makes `cssh`
+  print `CSSH_TITLE has an unknown token` and connect with the title left alone.
+- **Control characters are removed** from the result, so a host name or a
+  principal cannot carry an escape sequence into the title.
+- **The remote shell has the last word.** A prompt on the remote host that sets
+  the title itself (many distributions' default `bash` prompt does) replaces
+  this one once you are logged in.
+
+**tmux.** Inside tmux the title becomes the *pane* title (`#{pane_title}`,
+shown on the right of the default status line). The *window* name is a
+different thing: tmux derives it from the running program, which is why a
+session shows up as `cerberus-session`. To show the title there instead, for
+`cssh` sessions only, add this to `~/.tmux.conf`:
+
+```
+set -g automatic-rename-format '#{?#{==:#{pane_current_command},cerberus-session},#{pane_title},#{pane_current_command}}'
+```
+
+Other terminals that label a tab with the running program's name behave the
+same way: they show `cerberus-session` until they are told to use the title.
 
 ---
 

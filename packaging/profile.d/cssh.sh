@@ -58,6 +58,13 @@
 #                         disable and error instead.
 #   CSSH_AUTH             Authentication method: "kerberos" (default) or "oidc".
 #                         --oauth forces "oidc" for a single call.
+#   CSSH_TITLE            Terminal title for the session, e.g. 'crb: %r@%n'
+#                         (optional; unset or empty leaves the title alone).
+#                         Literal text plus tokens, lettered as in ssh_config(5):
+#                         %r login name on the remote host, %h remote host name
+#                         (after ssh_config HostName), %n host as typed, %u local
+#                         user name, %% a percent sign. Set only when stdout is a
+#                         terminal; the previous title is restored afterwards.
 #
 # ── OIDC authentication (CSSH_AUTH=oidc / --oauth) ───────────────────────────
 # For users without Kerberos, cssh can authenticate to the API with an OIDC
@@ -267,6 +274,37 @@ _cssh_clamp_int() {
     [ "$_v" -ge "$_min" ] || _v=$_min
     [ "$_v" -le "$_max" ] || _v=$_max
     printf '%s' "$_v"
+}
+
+# _cssh_title_expand prints the terminal title for a session: the CSSH_TITLE
+# format with its tokens replaced. The letters are the ones ssh_config(5) uses:
+#   %r  login name on the remote host     %h  remote host name
+#   %n  host as typed on the command line %u  local user name     %%  a percent
+# Anything else is literal text. An unknown token or a % at the very end makes
+# it return 1 and print nothing, so a typo is reported instead of shown.
+#   $1 = format   $2 = %r   $3 = %h   $4 = %n   $5 = %u
+# The result goes into a title escape sequence, so it passes through
+# _cssh_clean_line: no value (a HostName from ssh_config, a principal from a
+# certificate) can end that sequence early or start another one.
+_cssh_title_expand() {
+    local _fmt="$1" _out="" _lit
+    while [ -n "$_fmt" ]; do
+        case "$_fmt" in
+            %r*) _out="$_out$2"; _fmt=${_fmt#??} ;;
+            %h*) _out="$_out$3"; _fmt=${_fmt#??} ;;
+            %n*) _out="$_out$4"; _fmt=${_fmt#??} ;;
+            %u*) _out="$_out$5"; _fmt=${_fmt#??} ;;
+            %%*) _out="$_out%"; _fmt=${_fmt#??} ;;
+            %*)  return 1 ;;
+            *)
+                # Literal text up to the next %, or to the end.
+                _lit=${_fmt%%%*}
+                _out="$_out$_lit"
+                _fmt=${_fmt#"$_lit"}
+                ;;
+        esac
+    done
+    printf '%s' "$_out" | _cssh_clean_line
 }
 
 # _cssh_oidc_store persists an OAuth token-endpoint response to the on-disk cache
@@ -617,6 +655,7 @@ Flags:
 
 Env: CERBERUS_URL CERBERUS_CACERT CSSH_PUBKEY CSSH_REFRESH_BEFORE CSSH_PRINCIPALS
      CSSH_AUTH CSSH_OIDC_ISSUER CSSH_OIDC_CLIENT_ID CSSH_OIDC_SCOPE CSSH_OIDC_AUDIENCE
+     CSSH_TITLE
 EOF
     }
 
@@ -1245,16 +1284,52 @@ EOF
         && printf '%s\n' "$connect_exts" | grep -Fxq 'permit-session-renewal@cerberus'; then
         printf "cssh: this certificate permits session renewal, but cerberus-session is not installed; 'cssh --extend' will not work in this session (install cerberus-client 0.14.0 or later)\n" >&2
     fi
+
+    # CSSH_TITLE names the terminal after this session. It is worked out here,
+    # with the login name final, so %r is the account the session really opens.
+    # The escape sequences go to stdout and only when that is a terminal with a
+    # title to set: a pipe or a file would receive them as data, a dumb terminal
+    # would show them as text. A format that cannot be expanded costs the title,
+    # never the login.
+    local title="" title_cfg title_host title_typed
+    if [ -n "${CSSH_TITLE:-}" ] && [ -t 1 ]; then
+        case "${TERM:-dumb}" in
+            dumb|linux) ;;
+            *)
+                title_cfg=$(ssh -G "$@" 2>/dev/null)
+                title_host=$(printf '%s\n' "$title_cfg" | awk '$1 == "hostname" {print $2; exit}')
+                title_typed=$(printf '%s\n' "$title_cfg" | awk '$1 == "host" {print $2; exit}')
+                if ! title=$(_cssh_title_expand "$CSSH_TITLE" \
+                        "$(printf '%s\n' "$title_cfg" | awk '$1 == "user" {print $2; exit}')" \
+                        "$title_host" "${title_typed:-$title_host}" \
+                        "${USER:-$(id -un 2>/dev/null)}"); then
+                    printf 'cssh: CSSH_TITLE has an unknown token (known: %%r %%h %%n %%u %%%%); leaving the terminal title alone\n' >&2
+                    title=""
+                fi
+                ;;
+        esac
+    fi
+    if [ -n "$title" ]; then
+        # Save the title the terminal has (XTWINOPS 22), then set ours (OSC 0).
+        printf '\033[22;0t\033]0;%s\007' "$title"
+    fi
+
+    local rc
     if command -v cerberus-session >/dev/null 2>&1; then
         command cerberus-session --cert "$cert" --key "$privkey" \
             --script "$CSSH_SCRIPT_PATH" --pubkey "$pubkey" --url "$cerberus_url" \
             --cacert "$cacert" --auth "$auth_mode" --principals "$principals" -- "$@"
-        return $?
+        rc=$?
+    else
+        command ssh \
+            -o IdentitiesOnly=yes \
+            -o PreferredAuthentications=publickey \
+            -i "$privkey" \
+            -o CertificateFile="$cert" \
+            "$@"
+        rc=$?
     fi
-    command ssh \
-        -o IdentitiesOnly=yes \
-        -o PreferredAuthentications=publickey \
-        -i "$privkey" \
-        -o CertificateFile="$cert" \
-        "$@"
+    # Put the saved title back (XTWINOPS 23).
+    [ -z "$title" ] || printf '\033[23;0t'
+    return "$rc"
 }

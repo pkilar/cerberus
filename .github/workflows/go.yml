@@ -231,3 +231,10 @@ jobs:
 
       - name: cssh https and terminal-safety tests (zsh)
         run: zsh tests/cssh_https_terminal_test.sh
+
+      # These run cssh on a pseudo-terminal from script(1), part of util-linux.
+      - name: cssh terminal title tests (bash)
+        run: bash tests/cssh_title_test.sh
+
+      - name: cssh terminal title tests (zsh)
+        run: zsh tests/cssh_title_test.sh
