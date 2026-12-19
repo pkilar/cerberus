@@ -6,7 +6,7 @@
 # `latest` points at. Refresh the digest deliberately (Dependabot proposes it too)
 # and update the KMS policy's PCR0 from the new manifest before deploying:
 #   docker buildx imagetools inspect amazonlinux:2023   # "Digest:" is the index digest
-FROM amazonlinux:2023.12.20261204.0@sha256:386e13524bda53c8d004bb94298afa46ed683b5af2ffbda75f73912de14d6fb9
+FROM amazonlinux:2023.12.20261209.0@sha256:12e746b09180b77a55e59eff415133b76363a3353088c934bba86094cf96d8fb
 
 # Set the working directory inside the container.
 WORKDIR /app
