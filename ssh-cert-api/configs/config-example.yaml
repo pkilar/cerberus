@@ -147,6 +147,10 @@ observability_http:
 #     case-insensitively (Root is refused when root is listed). Add "root" here
 #     yourself if you want to keep denying it; otherwise add shared/role
 #     accounts you don't want self-issued (e.g. deploy, postgres).
+#     An entry is either a short uid, denied in every realm (root), or a full
+#     identity, denied in that realm only (root@EXAMPLE.COM). Each entry is
+#     compared with both the caller's short uid and the caller's full
+#     uid@REALM, so an e-mail style uid (alice@example.org) is listed as is.
 #   - `certificate_rules` supplies validity/permissions/etc. for the issued cert;
 #     its `allowed_principals` is ignored (the principal is the caller's uid).
 #   - The issued cert only opens accounts sshd authorizes for that principal

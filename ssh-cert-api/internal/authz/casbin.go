@@ -56,7 +56,7 @@ type CasbinAuthorizer struct {
 
 	// Self-service issuance (self_principal). selfEnabled gates the whole path.
 	selfRealms map[string]struct{}      // realms allowed to self-issue
-	selfDeny   map[string]struct{}      // short uids that may never self-issue (operator-configured; "root" is NOT floored here)
+	selfDeny   map[string]struct{}      // lower-cased uids and uid@realm identities that may never self-issue ("root" is NOT floored here)
 	selfRules  *config.CertificateRules // cert parameters for self-issued certs
 	selfOn     bool
 }
@@ -438,6 +438,12 @@ func (ca *CasbinAuthorizer) AuthorizeAll(ctx context.Context, userPrincipal stri
 // lower-cased and the caller's uid is lower-cased to look it up, so Root@REALM
 // cannot slip past a denied "root" on a directory that ignores case; the issued
 // principal keeps the caller's exact spelling.
+//
+// An entry is a short uid (denied in every realm) or a full uid@REALM identity
+// (denied in that realm). selfEligibleUID looks the caller up both ways,
+// because the two cannot be told apart by shape: a uid may itself contain "@",
+// as an OIDC e-mail claim does. Reading "root@FOO.COM" only as a uid would
+// leave root in FOO.COM issuable behind an entry written to stop it.
 func selfDenySet(deny []string) map[string]struct{} {
 	m := make(map[string]struct{}, len(deny))
 	for _, d := range deny {
@@ -449,7 +455,8 @@ func selfDenySet(deny []string) map[string]struct{} {
 // selfEligibleUID extracts the short uid from userPrincipal and reports
 // whether self_principal currently permits that uid to be self-issued:
 // self_principal is enabled, the caller's realm is in the allowlist, and the
-// uid is neither empty, "*", nor on the operator-configured denylist. It
+// uid is neither empty, "*", nor on the operator-configured denylist (as a
+// short uid or as the full identity). It
 // contains no group or Casbin logic — AuthorizeSelf and Authorize both call
 // this as the single source of self-eligibility, so a caller's own uid is
 // judged identically whether requested alone or alongside a group-granted
@@ -471,6 +478,9 @@ func (ca *CasbinAuthorizer) selfEligibleUID(userPrincipal string) (uid string, o
 		return "", false
 	}
 	if _, denied := ca.selfDeny[strings.ToLower(uid)]; denied {
+		return "", false
+	}
+	if _, denied := ca.selfDeny[strings.ToLower(userPrincipal)]; denied {
 		return "", false
 	}
 	return uid, true
