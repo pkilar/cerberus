@@ -160,6 +160,10 @@ test-cssh:
 	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_argparse_test.sh; fi
 	bash tests/cssh_https_terminal_test.sh
 	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_https_terminal_test.sh; fi
+	bash tests/cssh_login_as_test.sh
+	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_login_as_test.sh; fi
+	bash tests/cssh_guards_test.sh
+	@if command -v zsh >/dev/null 2>&1; then zsh tests/cssh_guards_test.sh; fi
 
 # Run tests with coverage
 test-coverage:

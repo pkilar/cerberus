@@ -232,6 +232,23 @@ jobs:
       - name: cssh https and terminal-safety tests (zsh)
         run: zsh tests/cssh_https_terminal_test.sh
 
+      - name: cssh file and reply guard tests (bash)
+        run: bash tests/cssh_guards_test.sh
+
+      - name: cssh file and reply guard tests (zsh)
+        run: zsh tests/cssh_guards_test.sh
+
+      # The renewal bridge sources cssh.sh with sh, which is dash here, so the
+      # sh run also shows that the file still parses under a POSIX shell.
+      - name: cssh --extend dispatch tests (bash)
+        run: bash tests/cssh_extend_test.sh
+
+      - name: cssh --extend dispatch tests (zsh)
+        run: zsh tests/cssh_extend_test.sh
+
+      - name: cssh --extend dispatch tests (sh)
+        run: sh tests/cssh_extend_test.sh
+
       # These run cssh on a pseudo-terminal from script(1), part of util-linux.
       - name: cssh terminal title tests (bash)
         run: bash tests/cssh_title_test.sh
