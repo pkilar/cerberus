@@ -411,6 +411,30 @@ test_expiring_mapped_cert_resigns() {
     assert_signed
 }
 
+# The cached cert's own principal list is read whole: a principal containing a
+# colon is one of its entries, so this cert does not match a request for alice
+# alone. No sidecar and no policy probe, so only that comparison can decide.
+test_cached_principal_with_a_colon_is_compared() {
+    setup
+    mint_cert "$CERT" 4242 alice,ops:deploy +1h
+    STUB_POLICY_CODE=404
+
+    run_cssh --sign-only --principals alice
+    assert_ok
+    assert_signed
+}
+
+# ...and a request naming both of them reuses it.
+test_cached_principal_with_a_colon_still_matches() {
+    setup
+    mint_cert "$CERT" 4242 alice,ops:deploy +1h
+    STUB_POLICY_CODE=404
+
+    run_cssh --sign-only --principals alice,ops:deploy
+    assert_ok
+    assert_not_signed
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -427,7 +451,9 @@ for _t in \
     test_policy_fingerprint_change_forces_a_resign \
     test_all_principals_records_a_dash \
     test_principal_switch_resigns_despite_mapping \
-    test_expiring_mapped_cert_resigns
+    test_expiring_mapped_cert_resigns \
+    test_cached_principal_with_a_colon_is_compared \
+    test_cached_principal_with_a_colon_still_matches
 do
     TESTS_RUN=$((TESTS_RUN + 1))
     if ( SANDBOX=""; trap cssh_test_cleanup EXIT; "$_t" ); then

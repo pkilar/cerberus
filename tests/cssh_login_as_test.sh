@@ -187,23 +187,23 @@ setup() {
         STUB_SSH_LOG STUB_SSH_G_USER
 }
 
-# mint_cert <dest> <serial> <principals> [extension]
-# principals is passed to ssh-keygen -n, so "a,b" mints two principals.
+# mint_cert <dest> <serial> <principals> [extension...]
+# principals is passed to ssh-keygen -n, so "a,b" mints two principals. An
+# extension is a name (a flag) or name=value.
 mint_cert() {
     _dest=$1
     _serial=$2
     _princ=$3
-    _ext=${4:-}
+    shift 3
+    # Rewrite each extension argument into a pair of ssh-keygen options.
+    for _ext in "$@"; do
+        set -- "$@" -O "extension:$_ext"
+        shift
+    done
     cp "$PUBKEY" "$SANDBOX/mint.pub" || fail "could not stage a key to sign"
-    if [ -n "$_ext" ]; then
-        "$REAL_SSH_KEYGEN" -q -s "$SANDBOX/ca" -I cssh-test \
-            -n "$_princ" -z "$_serial" -V +1h -O "extension:$_ext" \
-            "$SANDBOX/mint.pub" || fail "ssh-keygen could not mint a certificate"
-    else
-        "$REAL_SSH_KEYGEN" -q -s "$SANDBOX/ca" -I cssh-test \
-            -n "$_princ" -z "$_serial" -V +1h \
-            "$SANDBOX/mint.pub" || fail "ssh-keygen could not mint a certificate"
-    fi
+    "$REAL_SSH_KEYGEN" -q -s "$SANDBOX/ca" -I cssh-test \
+        -n "$_princ" -z "$_serial" -V +1h "$@" \
+        "$SANDBOX/mint.pub" || fail "ssh-keygen could not mint a certificate"
     mv "$SANDBOX/mint-cert.pub" "$_dest" || fail "could not place the minted cert"
     rm -f "$SANDBOX/mint.pub"
 }
@@ -329,6 +329,55 @@ test_extension_honoured_on_a_cached_certificate() {
     assert_stderr_contains "connecting as jsmith"
 }
 
+# ssh-keygen -L prints a valued extension as "name UNKNOWN OPTION: <hex> (len N)".
+# The colon in that line says nothing about where the Extensions block ends, so
+# the flag sorted after it must still be seen.
+test_valued_extension_before_the_flag_does_not_hide_it() {
+    setup
+    mint_cert "$SERVER_CERT" 240 jsmith access-level@example.com=production "$LOGIN_AS_EXT"
+    run_cssh root-ro@host
+    assert_ok
+    assert_connected_as jsmith
+    [ "$(cat "$SANDBOX/err")" = "cssh: certificate sets the login name; connecting as jsmith" ] \
+        || fail "want exactly the one notice on stderr, got: $(cat "$SANDBOX/err")"
+}
+
+test_valued_extensions_around_the_flag() {
+    setup
+    mint_cert "$SERVER_CERT" 241 jsmith aaa@example.com=1 access-level@example.com=a:b \
+        "$LOGIN_AS_EXT" team@example.com=backend zz@example.com
+    run_cssh root-ro@host
+    assert_ok
+    assert_connected_as jsmith
+}
+
+# A principal may contain a colon. It is still one entry of the list, so this
+# certificate carries two and there is no single account to choose.
+test_principal_with_a_colon_is_counted() {
+    setup
+    mint_cert "$SERVER_CERT" 242 jsmith,ops:deploy "$LOGIN_AS_EXT"
+    run_cssh root-ro@host
+    assert_ok
+    assert_no_user_override
+    assert_stderr_contains "carries 2 principals"
+}
+
+# Principals that read like block headers are entries of the Principals block:
+# they neither end it nor start an Extensions block holding the flag.
+test_principal_that_looks_like_a_header_is_only_a_principal() {
+    setup
+    mint_cert "$SERVER_CERT" 243 "jsmith,Extensions:,$LOGIN_AS_EXT"
+    run_cssh root-ro@host
+    assert_ok
+    assert_no_user_override
+
+    mint_cert "$SERVER_CERT" 244 'jsmith,Principals: root,Critical Options:' "$LOGIN_AS_EXT"
+    run_cssh --force root-ro@host
+    assert_ok
+    assert_no_user_override
+    assert_stderr_contains "carries 3 principals"
+}
+
 # The principal comes from the certificate, which the server issued, and ends up
 # in `-o User=`. A value that ssh or a user's ProxyCommand/Match exec template
 # would read as something other than a name aborts the connection: cssh does not
@@ -408,7 +457,11 @@ for _t in \
     test_newline_in_principal_is_never_a_login_name \
     test_unusable_login_name_is_printed_through_the_filter \
     test_ordinary_login_names_still_connect \
-    test_login_name_length_limit
+    test_login_name_length_limit \
+    test_valued_extension_before_the_flag_does_not_hide_it \
+    test_valued_extensions_around_the_flag \
+    test_principal_with_a_colon_is_counted \
+    test_principal_that_looks_like_a_header_is_only_a_principal
 do
     TESTS_RUN=$((TESTS_RUN + 1))
     if ( SANDBOX=""; trap cssh_test_cleanup EXIT; "$_t" ); then

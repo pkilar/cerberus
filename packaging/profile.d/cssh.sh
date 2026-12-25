@@ -935,16 +935,25 @@ EOF
             else
                 local cert_princ
                 # Extract the cert's principal list: the lines indented under
-                # "Principals:" up to the next "<Header>:" line (principal names
-                # carry no colon, so a ':' marks the end of the block).
+                # "Principals:". The block ends at the next line indented like a
+                # header, never because of what a line says: a principal may hold
+                # a colon or read like a header. A header is recognised only at
+                # the header indentation (that of the first indented line). A
+                # shallower line can only be the rest of a principal holding a
+                # newline, so it stays in the block and is counted.
                 cert_princ=$(printf '%s\n' "$cert_info" | awk '
-                    /^[[:space:]]*Principals:/ {
-                        rest=$0; sub(/^[[:space:]]*Principals:[[:space:]]*/,"",rest)
-                        if (rest!="" && rest!="(none)") print rest
-                        p=1; next
+                    !NF { next }
+                    { d = match($0, /[^[:space:]]/) - 1 }
+                    !hdr && d > 0 { hdr = d }
+                    d == hdr {
+                        p = /^[[:space:]]*Principals:/
+                        if (p) {
+                            rest=$0; sub(/^[[:space:]]*Principals:[[:space:]]*/,"",rest)
+                            if (rest!="" && rest!="(none)") print rest
+                        }
+                        next
                     }
-                    p && /:/ { p=0; next }
-                    p { gsub(/^[[:space:]]+/,""); if ($0!="") print }
+                    p { gsub(/^[[:space:]]+/,""); print }
                 ' | sort -u | tr '\n' ',')
                 # Prefer the sidecar's record of what this exact cert (by serial)
                 # was requested for, and under which server policy it was issued.
@@ -1224,21 +1233,30 @@ EOF
     # not have run (the cert can have just been signed), so read it here.
     local login_as="" connect_info connect_exts
     connect_info=$(ssh-keygen -L -f "$cert" 2>/dev/null)
+    # Blocks are delimited by indentation, as for the cached principals above: a
+    # valued extension prints as "name UNKNOWN OPTION: <hex> (len N)".
     connect_exts=$(printf '%s\n' "$connect_info" | awk '
-            /^[[:space:]]*Extensions:/ { p=1; next }
-            p && /:/ { p=0; next }
-            p { gsub(/^[[:space:]]+/,""); if ($1 != "") print $1 }
+            !NF { next }
+            { d = match($0, /[^[:space:]]/) - 1 }
+            !hdr && d > 0 { hdr = d }
+            d == hdr { p = /^[[:space:]]*Extensions:/; next }
+            p { print $1 }
         ')
     if printf '%s\n' "$connect_exts" | grep -Fxq 'login-as-principal@cerberus'; then
         local connect_princs princ_count
         connect_princs=$(printf '%s\n' "$connect_info" | awk '
-            /^[[:space:]]*Principals:/ {
-                rest=$0; sub(/^[[:space:]]*Principals:[[:space:]]*/,"",rest)
-                if (rest!="" && rest!="(none)") print rest
-                p=1; next
+            !NF { next }
+            { d = match($0, /[^[:space:]]/) - 1 }
+            !hdr && d > 0 { hdr = d }
+            d == hdr {
+                p = /^[[:space:]]*Principals:/
+                if (p) {
+                    rest=$0; sub(/^[[:space:]]*Principals:[[:space:]]*/,"",rest)
+                    if (rest!="" && rest!="(none)") print rest
+                }
+                next
             }
-            p && /:/ { p=0; next }
-            p { gsub(/^[[:space:]]+/,""); if ($0!="") print }
+            p { gsub(/^[[:space:]]+/,""); print }
         ' | awk 'NF')
         princ_count=$(printf '%s\n' "$connect_princs" | awk 'NF' | wc -l | tr -d ' ')
         if [ "$princ_count" -eq 1 ]; then
