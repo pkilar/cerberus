@@ -614,7 +614,30 @@ _cssh_policy_fingerprint() {
     return 0
 }
 
+# _cssh_absolute_file prints the absolute path of the existing file named by the
+# relative path $1, resolved against the current directory, or nothing.
+_cssh_absolute_file() {
+    local _path="$1" _dir _abs
+    [ -f "$_path" ] || return 0
+    case "$_path" in
+        */*) _dir=./${_path%/*} ;;
+        *) _dir=. ;;
+    esac
+    # -P follows symlinks before `..`, as opening the file does.
+    _abs=$(
+        unset -f cd pwd 2>/dev/null || :
+        unset CDPATH
+        \cd -P -- "$_dir" >/dev/null 2>&1 && \pwd -P
+    ) || return 0
+    _abs=${_abs%/}/${_path##*/}
+    [ "$_abs" -ef "$_path" ] && printf '%s' "$_abs"
+    return 0
+}
+
 # Capture source path for bash/zsh; POSIX shells use the installed path or override.
+# The renewal bridge later sources this path from whatever directory a session
+# was started in, so a relative one is resolved here, while the directory it is
+# relative to is still current.
 if [ -n "${BASH_VERSION:-}" ]; then
     CSSH_SCRIPT_PATH="${CSSH_SCRIPT_PATH:-${BASH_SOURCE[0]}}"
 elif [ -n "${ZSH_VERSION:-}" ]; then
@@ -622,6 +645,10 @@ elif [ -n "${ZSH_VERSION:-}" ]; then
 else
     CSSH_SCRIPT_PATH="${CSSH_SCRIPT_PATH:-/etc/profile.d/cssh.sh}"
 fi
+case "$CSSH_SCRIPT_PATH" in
+    /*) ;;
+    *) CSSH_SCRIPT_PATH=$(_cssh_absolute_file "$CSSH_SCRIPT_PATH") ;;
+esac
 cssh() {
     if [ "${1:-}" = --extend ]; then
         if [ "$#" -ne 1 ]; then
@@ -1280,9 +1307,22 @@ EOF
     # `cssh --extend` inside it can only fail with "no renewal bridge" -- and
     # nothing would say why until the user tried to extend, on the server,
     # where the fix is not. Say so here, on the machine that needs it.
-    if ! command -v cerberus-session >/dev/null 2>&1 \
-        && printf '%s\n' "$connect_exts" | grep -Fxq 'permit-session-renewal@cerberus'; then
-        printf "cssh: this certificate permits session renewal, but cerberus-session is not installed; 'cssh --extend' will not work in this session (install cerberus-client 0.14.0 or later)\n" >&2
+    #
+    # The helper also needs cssh.sh by absolute path: it sources it from this
+    # directory when a renewal is asked for. Checked again here because the
+    # variable can have changed since this file was sourced.
+    local use_helper=0 script_ok=0
+    case "${CSSH_SCRIPT_PATH:-}" in
+        /*) [ ! -f "$CSSH_SCRIPT_PATH" ] || script_ok=1 ;;
+    esac
+    if ! command -v cerberus-session >/dev/null 2>&1; then
+        if printf '%s\n' "$connect_exts" | grep -Fxq 'permit-session-renewal@cerberus'; then
+            printf "cssh: this certificate permits session renewal, but cerberus-session is not installed; 'cssh --extend' will not work in this session (install cerberus-client 0.14.0 or later)\n" >&2
+        fi
+    elif [ "$script_ok" -eq 1 ]; then
+        use_helper=1
+    elif printf '%s\n' "$connect_exts" | grep -Fxq 'permit-session-renewal@cerberus'; then
+        printf "cssh: this certificate permits session renewal, but CSSH_SCRIPT_PATH is not an absolute path to a file; 'cssh --extend' will not work in this session\n" >&2
     fi
 
     # CSSH_TITLE names the terminal after this session. It is worked out here,
@@ -1315,7 +1355,7 @@ EOF
     fi
 
     local rc
-    if command -v cerberus-session >/dev/null 2>&1; then
+    if [ "$use_helper" -eq 1 ]; then
         command cerberus-session --cert "$cert" --key "$privkey" \
             --script "$CSSH_SCRIPT_PATH" --pubkey "$pubkey" --url "$cerberus_url" \
             --cacert "$cacert" --auth "$auth_mode" --principals "$principals" -- "$@"

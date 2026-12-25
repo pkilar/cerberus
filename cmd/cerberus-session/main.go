@@ -267,6 +267,11 @@ func run() error {
 	if len(f.Args()) == 0 {
 		return errors.New("missing SSH arguments")
 	}
+	// A renewal sources the script from the session's directory, when the remote
+	// side asks for one: a relative path would name whatever file is there.
+	if !filepath.IsAbs(*script) {
+		return fmt.Errorf("--script must be an absolute path, got %q", *script)
+	}
 	original, e := certificate(*cert)
 	if e != nil {
 		return e
