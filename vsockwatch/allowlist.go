@@ -3,6 +3,7 @@ package vsockwatch
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/user"
 	"strconv"
@@ -154,7 +155,7 @@ func (a *Allowlist) Classify(ev Event) Classification {
 		return Classification{Verdict: Expected, Reason: "not an enclave-bound connection"}
 	}
 	if ev.Exe == "" {
-		return Classification{Verdict: Indeterminate, Reason: "process exe could not be resolved (already exited?)"}
+		return a.classifyUnresolvedExe(ev)
 	}
 	// After a package replaces the binary, a still-running process's
 	// /proc/<pid>/exe (and auditd's exe= field) reads "<path> (deleted)". That
@@ -178,19 +179,12 @@ func (a *Allowlist) Classify(ev Event) Classification {
 		return Classification{Verdict: Expected, Reason: reason}
 	}
 
-	uid, err := a.uid()
+	uid, mismatch, err := a.checkUID(ev.UID)
 	if err != nil {
-		return Classification{Verdict: Indeterminate, Reason: fmt.Sprintf("could not resolve expected uid for %q: %v", a.Username, err)}
+		return a.uidUnresolved(err)
 	}
-	if ev.UID != uid {
-		// The cached expected uid may simply be stale (see cgroup's mismatch
-		// handling below for why this matters in practice); one uncached
-		// re-check before declaring Anomalous costs a single lookup and only
-		// runs on the mismatch path, never on every event.
-		fresh, ferr := a.refreshUID()
-		if ferr != nil || ev.UID != fresh {
-			return Classification{Verdict: Anomalous, Reason: fmt.Sprintf("uid %d != expected %d (%s)", ev.UID, uid, a.Username)}
-		}
+	if mismatch {
+		return a.uidMismatch(ev.UID, uid)
 	}
 
 	// Cgroup is the strongest identity signal. It is not optional: when the
@@ -264,6 +258,59 @@ func (a *Allowlist) Classify(ev Event) Classification {
 		suffix = "/cgroup"
 	}
 	return expected("matches exe/uid" + suffix)
+}
+
+// classifyUnresolvedExe handles an event with no executable path. The uid was
+// recorded by the kernel at connect time and does not depend on the process
+// still being inspectable, so a known uid other than the service account's is
+// Anomalous. Everything else stays Indeterminate.
+func (a *Allowlist) classifyUnresolvedExe(ev Event) Classification {
+	unresolved := Classification{Verdict: Indeterminate, Reason: "process exe could not be resolved (already exited?)"}
+	if !uidKnown(ev) {
+		return unresolved
+	}
+	uid, mismatch, err := a.checkUID(ev.UID)
+	if err != nil {
+		return a.uidUnresolved(err)
+	}
+	if mismatch {
+		return a.uidMismatch(ev.UID, uid)
+	}
+	return unresolved
+}
+
+// uidKnown reports whether ev.UID is a uid the kernel actually reported. Event
+// has no separate "unknown" marker: the audit parser yields 0 for a missing or
+// malformed uid field, so 0 is trusted only from the eBPF probe, which reads it
+// from the kernel. (uid_t)-1 is never a process's uid.
+func uidKnown(ev Event) bool {
+	return ev.UID != math.MaxUint32 && (ev.UID != 0 || ev.Source == SourceEBPF)
+}
+
+// checkUID compares got with the service account's uid. A mismatch against the
+// cached value is confirmed with one uncached lookup, since the cache may be
+// stale; that costs a lookup only on the mismatch path.
+func (a *Allowlist) checkUID(got uint32) (expected uint32, mismatch bool, err error) {
+	expected, err = a.uid()
+	if err != nil || got == expected {
+		return expected, false, err
+	}
+	return expected, !a.isFreshUID(got), nil
+}
+
+// isFreshUID reports whether got is the service account's uid as an uncached
+// lookup returns it. A failed lookup confirms nothing, so the mismatch stands.
+func (a *Allowlist) isFreshUID(got uint32) bool {
+	fresh, err := a.refreshUID()
+	return err == nil && got == fresh
+}
+
+func (a *Allowlist) uidUnresolved(err error) Classification {
+	return Classification{Verdict: Indeterminate, Reason: fmt.Sprintf("could not resolve expected uid for %q: %v", a.Username, err)}
+}
+
+func (a *Allowlist) uidMismatch(got, expected uint32) Classification {
+	return Classification{Verdict: Anomalous, Reason: fmt.Sprintf("uid %d != expected %d (%s)", got, expected, a.Username)}
 }
 
 // noteCgroupLookup logs the expected-cgroup lookup's health on state CHANGES
