@@ -127,6 +127,86 @@ test_every_curl_call_is_pinned_to_https() {
 }
 
 # ---------------------------------------------------------------------------
+# No curlrc
+# ---------------------------------------------------------------------------
+
+# curl reads ~/.curlrc (or the one under CURL_HOME or XDG_CONFIG_HOME) unless -q
+# is its first argument, and such a file can switch off certificate checking,
+# follow redirects or set a proxy.
+
+# assert_curl_calls_skip_curlrc: every curl call logged so far has -q first.
+assert_curl_calls_skip_curlrc() {
+    awk 'first { if ($0 != "-q") bad = 1; first = 0 }
+         /^=== call$/ { first = 1 }
+         END { exit bad }' "$STUB_CURL_ARGV" \
+        || fail "a curl call does not start with -q: $(grep -A1 '^=== call$' "$STUB_CURL_ARGV" | tr '\n' ' ')"
+}
+
+assert_url_called() {
+    grep -Fxq -- "$1" "$STUB_CURL_URLS" || fail "expected a curl call for $1: $(cat "$STUB_CURL_URLS")"
+}
+
+test_kerberos_curl_calls_skip_curlrc() {
+    setup
+    mint_cert "$SERVER_CERT" 540
+    run_cssh --sign-only --force host
+    assert_ok
+    assert_url_called https://cerberus.test/sign
+    assert_curl_calls_skip_curlrc
+    run_cssh --sign-only host   # cached: the policy probe
+    assert_ok
+    assert_url_called https://cerberus.test/policy
+    assert_curl_calls_skip_curlrc
+}
+
+test_device_flow_curl_calls_skip_curlrc() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 541
+    run_cssh --sign-only --force host
+    assert_ok
+    assert_url_called https://idp.test/.well-known/openid-configuration
+    assert_url_called https://idp.test/device
+    assert_url_called https://idp.test/token
+    assert_url_called https://cerberus.test/sign
+    assert_curl_calls_skip_curlrc
+    run_cssh --sign-only host   # cached: the policy probe with a bearer token
+    assert_ok
+    assert_url_called https://cerberus.test/policy
+    assert_curl_calls_skip_curlrc
+}
+
+test_refresh_curl_calls_skip_curlrc() {
+    setup
+    oidc_env
+    mint_cert "$SERVER_CERT" 542
+    write_token_cache AT-OLD-111 RT-SECRET-123 -600
+    run_cssh --sign-only --force host
+    assert_ok
+    assert_url_called https://idp.test/token
+    assert_curl_calls_skip_curlrc
+}
+
+# Reads cssh.sh itself, so that a call added later cannot leave -q out. A line
+# that names curl as a word, outside a comment, has to be `curl -q ...`, or
+# `curl "$@"` after a `set -- -q ...` in the same command substitution.
+test_every_curl_call_site_in_the_source_starts_with_q() {
+    _bad=$(awk '
+        /^[[:space:]]*#/ { next }
+        /\$\($/ { q = 0 }
+        /(^|[;&|({[:space:]])set -- / && !/set -- "\$@"/ { q = /set -- -q([[:space:]]|$)/ }
+        /(^|[^A-Za-z0-9_.-])curl($|[^A-Za-z0-9_.=-])/ {
+            sites++
+            if ($0 ~ /(^|[^A-Za-z0-9_.-])curl -q([[:space:]]|$)/) next
+            if (q && $0 ~ /(^|[[:space:]])curl "\$@"/) next
+            printf "line %d: %s\n", NR, $0
+            bad = 1
+        }
+        END { if (sites < 6) { print "found only " sites + 0 " curl call sites"; bad = 1 } exit bad }
+    ' "$CSSH_SH") || fail "$_bad"
+}
+
+# ---------------------------------------------------------------------------
 # Terminal safety
 # ---------------------------------------------------------------------------
 
@@ -553,6 +633,10 @@ run_tests \
     test_oidc_issuer_must_be_https \
     test_discovered_endpoints_must_be_https \
     test_every_curl_call_is_pinned_to_https \
+    test_kerberos_curl_calls_skip_curlrc \
+    test_device_flow_curl_calls_skip_curlrc \
+    test_refresh_curl_calls_skip_curlrc \
+    test_every_curl_call_site_in_the_source_starts_with_q \
     test_signing_error_body_is_stripped \
     test_signing_raw_body_is_stripped \
     test_device_flow_prompt_is_stripped \
