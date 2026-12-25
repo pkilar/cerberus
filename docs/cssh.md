@@ -562,4 +562,7 @@ for example after a policy change: the bridge refuses it, tells the remote side 
 that the certificate changed, and logs the differing field on the workstation
 (`session.renew.policy_changed`). Connect again to pick up the new policy. No credentials or private keys are sent remotely.
 For a cssh script installed elsewhere, set `CSSH_SCRIPT_PATH` to its absolute path;
-bash and zsh also capture the path when sourcing this file.
+bash and zsh also capture the path when sourcing this file. A relative path is resolved
+when the file is sourced. If the result is not an absolute path to a file, `cssh` connects
+over plain `ssh` without the renewal bridge and says so for a renewable certificate, and
+`cerberus-session` refuses a relative `--script`.

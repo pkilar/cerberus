@@ -15,6 +15,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -494,4 +495,51 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &buf
+}
+
+func TestRunRefusesRelativeScriptPath(t *testing.T) {
+	for _, script := range []string{"cssh.sh", "./cssh.sh", "../cssh.sh", "profile.d/cssh.sh", ""} {
+		t.Run(script, func(t *testing.T) {
+			dir := t.TempDir()
+			// Anything that ran ssh, or sourced the script, would leave a marker.
+			for name, body := range map[string]string{
+				"ssh":     "#!/bin/sh\n: > \"$TEST_MARKER\"\n",
+				"cssh.sh": ": > \"$TEST_MARKER\"\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			marker := filepath.Join(dir, "marker")
+			t.Chdir(dir)
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("TEST_MARKER", marker)
+			_, private, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer, err := ssh.NewSignerFromKey(private)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.UserCert, ValidPrincipals: []string{"user"}, ValidBefore: ssh.CertTimeInfinity}
+			if err := cert.SignCert(rand.Reader, signer); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile("cert.pub", ssh.MarshalAuthorizedKey(cert), 0600); err != nil {
+				t.Fatal(err)
+			}
+			old := os.Args
+			os.Args = []string{"cerberus-session", "--cert", "cert.pub", "--key", "key", "--script", script, "--", "host"}
+			t.Cleanup(func() { os.Args = old })
+
+			err = run()
+			if err == nil || !strings.Contains(err.Error(), "--script must be an absolute path") {
+				t.Fatalf("run() = %v, want a refusal of the script path", err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("ssh or the script ran: %v", err)
+			}
+		})
+	}
 }

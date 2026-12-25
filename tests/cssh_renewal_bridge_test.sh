@@ -141,6 +141,7 @@ install_helper() {
     cat >"$SANDBOX/bin/cerberus-session" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$*" >>"$STUB_HELPER_LOG"
+printf '%s\n' "$@" >"$STUB_HELPER_LOG.args"
 exit 0
 STUB
     chmod +x "$SANDBOX/bin/cerberus-session" || fail "could not make the helper stub executable"
@@ -312,11 +313,143 @@ test_sign_only_does_not_warn() {
     assert_stderr_lacks "$WARNING"
 }
 
+# ---------------------------------------------------------------------------
+# The script path handed to the helper
+#
+# The helper sources cssh.sh by path, from the directory the session was started
+# in, when the remote side asks for a renewal. A relative path would name
+# whatever file sits there, so only an absolute one is ever handed over.
+# ---------------------------------------------------------------------------
+
+SCRIPT_WARNING="CSSH_SCRIPT_PATH is not an absolute path to a file"
+
+# script_arg prints the --script value the helper stub was given.
+script_arg() {
+    awk 'found { print; exit } $0 == "--script" { found = 1 }' "$HELPER_LOG.args"
+}
+
+# connect_renewable opens a renewable session from a directory that is not the
+# one cssh.sh was sourced from.
+connect_renewable() {
+    install_helper
+    mint_cert "$SERVER_CERT" "$1" "$RENEW_EXT" "$TERMINATE_EXT"
+    mkdir -p "$SANDBOX/elsewhere" && cd "$SANDBOX/elsewhere" || fail "could not change directory"
+    run_cssh host
+    assert_ok
+}
+
+# assert_script_is <file>: the helper got an absolute path naming <file>.
+assert_script_is() {
+    [ -s "$HELPER_LOG" ] || fail "expected cssh to connect through cerberus-session: $(cat "$SANDBOX/err")"
+    _script=$(script_arg)
+    case "$_script" in /*) ;; *) fail "--script is not absolute: '$_script'" ;; esac
+    [ "$_script" -ef "$1" ] || fail "--script '$_script' is not $1"
+    assert_stderr_lacks "$SCRIPT_WARNING"
+}
+
+assert_bridge_unused() {
+    [ ! -s "$HELPER_LOG" ] || fail "the helper must not run: $(cat "$HELPER_LOG")"
+    assert_connected_over_plain_ssh
+    assert_stderr_contains "$SCRIPT_WARNING"
+    assert_stderr_contains "cssh --extend"
+}
+
+# source_from_sandbox <name used to source> <where to put the copy>: sources a
+# copy of cssh.sh the way a user would, from $SANDBOX.
+source_from_sandbox() {
+    mkdir -p "$(dirname -- "$SANDBOX/$2")" || fail "could not create the script directory"
+    cp "$CSSH_SH" "$SANDBOX/$2" || fail "could not copy cssh.sh"
+    cd "$SANDBOX" || fail "could not change directory"
+    unset CSSH_SCRIPT_PATH
+    # shellcheck disable=SC1090
+    . "$1"
+}
+
+test_absolute_source_path_is_passed_unchanged() {
+    setup
+    unset CSSH_SCRIPT_PATH
+    . "$CSSH_SH"
+    connect_renewable 210
+    [ "$(script_arg)" = "$CSSH_SH" ] || fail "--script changed: $(script_arg)"
+}
+
+test_relative_source_path_is_made_absolute() {
+    setup
+    source_from_sandbox ./cssh.sh cssh.sh
+    connect_renewable 211
+    assert_script_is "$SANDBOX/cssh.sh"
+}
+
+test_dot_dot_and_spaces_in_the_source_path() {
+    setup
+    mkdir -p "$SANDBOX/other"
+    source_from_sandbox "other/../my tools/cssh.sh" "my tools/cssh.sh"
+    connect_renewable 212
+    assert_script_is "$SANDBOX/my tools/cssh.sh"
+}
+
+# `..` after a symlinked directory leads to the parent of its target, which is
+# where the shell reads the file from; the recorded path has to agree.
+test_symlinked_directory_resolves_to_the_file_that_was_sourced() {
+    setup
+    mkdir -p "$SANDBOX/real/sub" && ln -s "$SANDBOX/real/sub" "$SANDBOX/link" \
+        || fail "could not create the symlink"
+    source_from_sandbox link/../cssh.sh real/cssh.sh
+    connect_renewable 213
+    assert_script_is "$SANDBOX/real/cssh.sh"
+}
+
+test_name_found_on_path_is_made_absolute() {
+    setup
+    PATH="$SANDBOX/onpath:$PATH"
+    source_from_sandbox cssh.sh onpath/cssh.sh
+    connect_renewable 214
+    assert_script_is "$SANDBOX/onpath/cssh.sh"
+}
+
+test_relative_override_from_the_environment_is_made_absolute() {
+    setup
+    cp "$CSSH_SH" "$SANDBOX/override.sh" || fail "could not copy cssh.sh"
+    cd "$SANDBOX" || fail "could not change directory"
+    CSSH_SCRIPT_PATH=override.sh
+    export CSSH_SCRIPT_PATH
+    . "$CSSH_SH"
+    connect_renewable 215
+    assert_script_is "$SANDBOX/override.sh"
+}
+
+test_unresolvable_override_leaves_the_bridge_unused() {
+    setup
+    cd "$SANDBOX" || fail "could not change directory"
+    CSSH_SCRIPT_PATH=missing.sh
+    export CSSH_SCRIPT_PATH
+    . "$CSSH_SH"
+    connect_renewable 216
+    assert_bridge_unused
+}
+
+# The variable can also be changed after sourcing, so it is checked again where
+# it is handed over.
+test_relative_path_set_after_sourcing_is_not_passed_on() {
+    setup
+    CSSH_SCRIPT_PATH=cssh.sh
+    connect_renewable 217
+    assert_bridge_unused
+}
+
 for _t in \
     test_warns_when_the_helper_is_missing \
     test_no_warning_without_the_renewal_extension \
     test_no_warning_when_the_helper_is_installed \
-    test_sign_only_does_not_warn
+    test_sign_only_does_not_warn \
+    test_absolute_source_path_is_passed_unchanged \
+    test_relative_source_path_is_made_absolute \
+    test_dot_dot_and_spaces_in_the_source_path \
+    test_symlinked_directory_resolves_to_the_file_that_was_sourced \
+    test_name_found_on_path_is_made_absolute \
+    test_relative_override_from_the_environment_is_made_absolute \
+    test_unresolvable_override_leaves_the_bridge_unused \
+    test_relative_path_set_after_sourcing_is_not_passed_on
 do
     TESTS_RUN=$((TESTS_RUN + 1))
     if ( SANDBOX=""; trap cssh_test_cleanup EXIT; "$_t" ); then
