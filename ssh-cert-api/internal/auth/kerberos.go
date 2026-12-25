@@ -9,13 +9,18 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/pkilar/cerberus/logging"
 
+	"github.com/jcmturner/gokrb5/v8/credentials"
+	"github.com/jcmturner/gokrb5/v8/iana/nametype"
 	"github.com/jcmturner/gokrb5/v8/keytab"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"github.com/jcmturner/gokrb5/v8/service"
@@ -34,6 +39,30 @@ var errNotNegTokenInit = errors.New("expected NegTokenInit, got NegTokenResp")
 // with errors.Is rather than treating every error as a failure.
 var ErrNoAuthorizationHeader = errors.New("missing Authorization header")
 
+// Refusals AuthenticateRequest makes itself, as opposed to the ones the
+// Kerberos library returns. They are distinct values so a test can tell which
+// check refused a request.
+var (
+	errShortCiphertext      = errors.New("AP-REQ verification failed: encrypted part is too short")
+	errKerberosLibraryPanic = errors.New("AP-REQ verification failed: malformed token")
+	errClientNameRefused    = errors.New("AP-REQ verification failed: client name is not a one-part principal name")
+	errPACNameMismatch      = errors.New("AP-REQ verification failed: client name does not match the account named in the ticket's PAC")
+	errPACMissing           = errors.New("AP-REQ verification failed: ticket has no PAC and its realm must present one")
+)
+
+// minCiphertextLen is the shortest ticket or authenticator ciphertext handed to
+// the Kerberos library. The library strips the checksum by slicing before it
+// looks at the length, so a ciphertext shorter than its encryption type's
+// checksum (12 to 24 bytes, depending on the type) panics, and the ticket is
+// decrypted before anything is authenticated. Every supported type needs more
+// than 24 bytes for a checksum, a confounder and one byte of data, so nothing
+// genuine is this short.
+const minCiphertextLen = 24
+
+// maxReportedRealms bounds how many realms are remembered as already reported
+// by auth.kerberos.pac_not_required.
+const maxReportedRealms = 64
+
 type Authenticator interface {
 	AuthenticateRequest(r *http.Request) (*AuthenticatedUser, error)
 }
@@ -44,6 +73,42 @@ type KerberosAuthenticator struct {
 	keytab   *keytab.Keytab
 	spnego   *spnego.SPNEGO
 	settings *service.Settings
+
+	// requirePAC lists the realms whose tickets must carry a PAC.
+	requirePAC []string
+
+	// reported holds the realms already named by auth.kerberos.pac_not_required.
+	reportedMu sync.Mutex
+	reported   map[string]struct{}
+}
+
+// KerberosOption configures a KerberosAuthenticator.
+type KerberosOption func(*KerberosAuthenticator)
+
+// RequirePAC names the realms whose tickets must carry a PAC (config key
+// require_pac_realms); a ticket from one of them without a PAC is refused.
+// Realm names are matched without regard to case, so a spelling slip cannot
+// leave the requirement off.
+//
+// An Active Directory KDC names the account it authenticated in the PAC, and
+// AuthenticateRequest refuses a ticket whose client name differs from it. That
+// check needs a PAC to look at, and a requester can ask such a KDC to leave the
+// PAC out, so every realm served by Active Directory belongs in this list. A
+// realm whose KDC issues no PAC (MIT, Heimdal) must stay out of it.
+func RequirePAC(realms []string) KerberosOption {
+	return func(k *KerberosAuthenticator) {
+		k.requirePAC = append(k.requirePAC, realms...)
+	}
+}
+
+// libraryLog forwards the Kerberos library's diagnostics to slog at Debug. The
+// library must be given a logger: it reports authorization data it cannot
+// decode through the configured one, and calling a nil logger panics.
+type libraryLog struct{}
+
+func (libraryLog) Write(p []byte) (int, error) {
+	slog.Debug("auth.kerberos.library", "message", truncateForLog(strings.TrimSpace(string(p))))
+	return len(p), nil
 }
 
 // AuthenticatedUser is the identity produced by an Authenticator. Username and
@@ -60,7 +125,7 @@ type AuthenticatedUser struct {
 	Method   string
 }
 
-func NewKerberosAuthenticator(keytabPath string, servicePrincipal string) (*KerberosAuthenticator, error) {
+func NewKerberosAuthenticator(keytabPath string, servicePrincipal string, opts ...KerberosOption) (*KerberosAuthenticator, error) {
 	if err := checkKeytabPermissions(keytabPath); err != nil {
 		return nil, err
 	}
@@ -82,24 +147,27 @@ func NewKerberosAuthenticator(keytabPath string, servicePrincipal string) (*Kerb
 	// KDC issues both SPNs with the same key (one AD account) — tickets still
 	// decrypt. An "@REALM" suffix is accepted and ignored for the lookup (the
 	// ticket's own realm is what the keytab entry must carry).
-	var settings *service.Settings
-	var spnegoService *spnego.SPNEGO
-
+	settings := []func(*service.Settings){service.Logger(log.New(libraryLog{}, "", 0))}
 	if servicePrincipal != "" {
 		logging.Debug("Configuring Kerberos authenticator to decrypt tickets with keytab entry: %s", servicePrincipal)
-		settings = service.NewSettings(kt, service.KeytabPrincipal(servicePrincipal))
-		spnegoService = spnego.SPNEGOService(kt, service.KeytabPrincipal(servicePrincipal))
+		settings = append(settings, service.KeytabPrincipal(servicePrincipal))
 	} else {
 		logging.Debug("Configuring Kerberos authenticator to decrypt tickets with the keytab entry named in each ticket")
-		settings = service.NewSettings(kt)
-		spnegoService = spnego.SPNEGOService(kt)
 	}
 
-	return &KerberosAuthenticator{
+	k := &KerberosAuthenticator{
 		keytab:   kt,
-		spnego:   spnegoService,
-		settings: settings,
-	}, nil
+		spnego:   spnego.SPNEGOService(kt, settings...),
+		settings: service.NewSettings(kt, settings...),
+		reported: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(k)
+	}
+	if len(k.requirePAC) > 0 {
+		slog.Info("auth.kerberos.pac_required", "realms", k.requirePAC)
+	}
+	return k, nil
 }
 
 func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*AuthenticatedUser, error) {
@@ -122,28 +190,9 @@ func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*Authentic
 	// replayable authenticator within the clock-skew window.
 	logging.Debug("Kerberos authentication attempted (keytab entries=%d, token_len=%d)", len(k.keytab.Entries), len(spnegoToken))
 
-	apReq, err := parseSPNEGOAPReq(spnegoToken)
+	apReq, creds, err := k.verifyToken(spnegoToken, r.RemoteAddr)
 	if err != nil {
 		return nil, err
-	}
-
-	// The ticket's service name is sent in the clear beside the encrypted part, so
-	// any client holding a valid ticket can blank it. gokrb5 then indexes
-	// SName.NameString[0] without a length check (APReq.DecryptAuthenticator) and
-	// panics; refuse before it gets that far.
-	if len(apReq.Ticket.SName.NameString) == 0 {
-		return nil, errors.New("AP-REQ ticket has an empty service name")
-	}
-
-	valid, _, err := service.VerifyAPREQ(apReq, k.settings)
-	if err != nil {
-		return nil, fmt.Errorf("AP-REQ verification failed: %w", err)
-	}
-	if !valid {
-		// VerifyAPREQ returns (false, _, nil) on legitimate rejections such
-		// as replay-cache hits or expired authenticators — wrapping a nil
-		// err with %w renders as "<nil>" and obscures the cause.
-		return nil, errors.New("AP-REQ verification failed: token rejected")
 	}
 
 	// The identity must come from the ticket, never from the authenticator.
@@ -164,14 +213,35 @@ func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*Authentic
 		return nil, errors.New("AP-REQ verification failed: authenticator realm does not match ticket realm")
 	}
 
+	// Only a one-part name of the ordinary principal type is a login. The name
+	// becomes one string that is matched against members:, looked up in LDAP and
+	// issued as a principal, so a multi-part name (a service such as
+	// host/web1.example.com, or an instance such as alice/admin) and a one-part
+	// name that happens to contain "/" would read the same. An enterprise name
+	// (user@domain) is an alias the requester picks, not an account name.
+	cname := ticket.CName
+	if cname.NameType != nametype.KRB_NT_PRINCIPAL || len(cname.NameString) != 1 || cname.NameString[0] == "" {
+		slog.Warn("auth.kerberos.name_refused",
+			"name", truncateForLog(cname.PrincipalNameString()),
+			"name_type", cname.NameType,
+			"name_parts", len(cname.NameString),
+			"realm", truncateForLog(ticket.CRealm),
+			"remote_addr", r.RemoteAddr)
+		return nil, errClientNameRefused
+	}
+
 	// Require a non-empty realm. Falling back to an empty realm silently
 	// produces a "user@" key string that won't match any group in config.yaml
 	// and would just deny access without a clear reason — fail loudly here
 	// so the cause is in the auth log.
-	username := ticket.CName.PrincipalNameString()
+	username := cname.NameString[0]
 	realm := ticket.CRealm
 	if realm == "" {
 		return nil, fmt.Errorf("kerberos credential has no realm")
+	}
+
+	if err := k.checkPAC(creds, username, realm, r.RemoteAddr); err != nil {
+		return nil, err
 	}
 
 	slog.Info("auth.success", "principal", username+"@"+realm, "method", "kerberos", "remote_addr", r.RemoteAddr)
@@ -181,6 +251,134 @@ func (k *KerberosAuthenticator) AuthenticateRequest(r *http.Request) (*Authentic
 		Realm:    realm,
 		Method:   "kerberos",
 	}, nil
+}
+
+// verifyToken parses a SPNEGO token and verifies the AP-REQ inside it. Every
+// call into the Kerberos library on the request path is made from here, under
+// one recover: the library indexes and slices what it is given in several
+// places without checking a length first, and the ticket is parsed before the
+// caller is authenticated. A panic becomes an ordinary refusal with one log
+// line, so a crafted token costs its sender a 401 and nothing more.
+func (k *KerberosAuthenticator) verifyToken(token []byte, remoteAddr string) (apReq *messages.APReq, creds *credentials.Credentials, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Warn("auth.kerberos.parser_panic",
+				"panic", truncateForLog(fmt.Sprint(p)),
+				"token_len", len(token),
+				"remote_addr", remoteAddr)
+			apReq, creds, err = nil, nil, errKerberosLibraryPanic
+		}
+	}()
+
+	apReq, err = parseSPNEGOAPReq(token)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// The ticket's service name is sent in the clear beside the encrypted part, so
+	// any client holding a valid ticket can blank it. gokrb5 then indexes
+	// SName.NameString[0] without a length check (APReq.DecryptAuthenticator) and
+	// panics; refuse before it gets that far.
+	if len(apReq.Ticket.SName.NameString) == 0 {
+		return nil, nil, errors.New("AP-REQ ticket has an empty service name")
+	}
+
+	// Both encrypted parts are the sender's bytes: the ticket needs no key at
+	// all to submit, the authenticator only a valid ticket.
+	if len(apReq.Ticket.EncPart.Cipher) < minCiphertextLen || len(apReq.EncryptedAuthenticator.Cipher) < minCiphertextLen {
+		return nil, nil, errShortCiphertext
+	}
+
+	valid, creds, err := service.VerifyAPREQ(apReq, k.settings)
+	if err != nil {
+		return nil, nil, fmt.Errorf("AP-REQ verification failed: %w", err)
+	}
+	if !valid || creds == nil {
+		// VerifyAPREQ returns (false, _, nil) on legitimate rejections such
+		// as replay-cache hits or expired authenticators — wrapping a nil
+		// err with %w renders as "<nil>" and obscures the cause.
+		return nil, nil, errors.New("AP-REQ verification failed: token rejected")
+	}
+	return apReq, creds, nil
+}
+
+// checkPAC holds the ticket's client name against its PAC.
+//
+// A ticket is issued by the KDC, but in Active Directory its client name is the
+// name the requester asked for, resolved through more than one attribute: a
+// user whose userPrincipalName is root@REALM, or a machine account named root$,
+// is issued a ticket that says "root". The PAC in the same ticket names the
+// account the KDC actually authenticated (its sAMAccountName), and gokrb5 has
+// already verified the PAC's signature with the service key. So when a PAC is
+// present the two names must agree, and a realm listed in require_pac_realms
+// must present one.
+func (k *KerberosAuthenticator) checkPAC(creds *credentials.Credentials, username, realm, remoteAddr string) error {
+	required := slices.ContainsFunc(k.requirePAC, func(r string) bool { return strings.EqualFold(r, realm) })
+
+	attr, hasPAC := creds.Attributes()[credentials.AttributeKeyADCredentials]
+	if !hasPAC {
+		if !required {
+			return nil
+		}
+		slog.Warn("auth.kerberos.pac_missing",
+			"name", truncateForLog(username),
+			"realm", truncateForLog(realm),
+			"remote_addr", remoteAddr)
+		return errPACMissing
+	}
+
+	ad, ok := attr.(credentials.ADCredentials)
+	if !ok || !equalFoldASCII(ad.EffectiveName, username) {
+		slog.Warn("auth.kerberos.pac_name_mismatch",
+			"name", truncateForLog(username),
+			"pac_name", truncateForLog(ad.EffectiveName),
+			"realm", truncateForLog(realm),
+			"remote_addr", remoteAddr)
+		return errPACNameMismatch
+	}
+
+	if !required && k.reportOnce(realm) {
+		slog.Warn("auth.kerberos.pac_not_required",
+			"realm", truncateForLog(realm),
+			"detail", "this realm issues PACs but is not listed in require_pac_realms, so a ticket without one is accepted unchecked")
+	}
+	return nil
+}
+
+// reportOnce reports whether realm is being seen for the first time.
+func (k *KerberosAuthenticator) reportOnce(realm string) bool {
+	k.reportedMu.Lock()
+	defer k.reportedMu.Unlock()
+	if _, seen := k.reported[realm]; seen || len(k.reported) >= maxReportedRealms {
+		return false
+	}
+	k.reported[realm] = struct{}{}
+	return true
+}
+
+// equalFoldASCII reports whether a and b are equal when the case of ASCII
+// letters is ignored. Active Directory matches account names without regard to
+// case and puts the name as the requester typed it into the ticket, so "Alice"
+// and "alice" are one account. Anything outside ASCII must match byte for
+// byte: Unicode case folding would also equate look-alikes such as U+017F
+// with "s", which the directory keeps apart.
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		x, y := a[i], b[i]
+		if 'A' <= x && x <= 'Z' {
+			x += 'a' - 'A'
+		}
+		if 'A' <= y && y <= 'Z' {
+			y += 'a' - 'A'
+		}
+		if x != y {
+			return false
+		}
+	}
+	return true
 }
 
 // maxLoggedRealmBytes caps how much of a client-supplied realm string reaches
