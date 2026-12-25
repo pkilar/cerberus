@@ -47,12 +47,21 @@ type auditRecord struct {
 	fields     map[string]string
 }
 
+// auditEnrichmentSeparator is auditd's AUDIT_INTERP_SEPARATOR.
+const auditEnrichmentSeparator = "\x1d"
+
 // parseAuditLine parses a single audit log line. ok is false for lines that
 // don't match the expected `type=X msg=audit(...):` shape (blank lines,
 // continuation lines, or unrelated record types we don't care about). With
 // auditd.conf's name_format set (hostname, fqd, numeric or user) every line is
 // led by one `node=<name> ` token before `type=`; that one token is skipped.
+// With log_format = ENRICHED auditd appends auditEnrichmentSeparator and then
+// interpreted KEY=value fields directly after the last raw field; everything from
+// the first separator on is discarded before any field is read. The kernel
+// hex-encodes untrusted strings holding control bytes, so a raw record never
+// contains it.
 func parseAuditLine(line string) (rec auditRecord, ok bool) {
+	line, _, _ = strings.Cut(line, auditEnrichmentSeparator)
 	line = strings.TrimSpace(line)
 	if rest, found := strings.CutPrefix(line, "node="); found {
 		name, after, found := strings.Cut(rest, " ")
@@ -161,6 +170,10 @@ const (
 	auditUnparseableThreshold = 50
 	// auditBadLineBytes is how much of the first unparseable line is logged.
 	auditBadLineBytes = 40
+	// auditUndecodableSockaddrThreshold is how many SOCKADDR records in a row,
+	// with no decodable one between them, must fail to decode before the watcher
+	// reports that it cannot see connect targets.
+	auditUndecodableSockaddrThreshold = 50
 )
 
 // pending is the half-assembled state of one audit event, keyed by msgID.
@@ -376,6 +389,10 @@ type AuditWatcher struct {
 	badRun      int    // consecutive non-blank lines that failed to parse
 	firstBad    string // the first of them, cut to auditBadLineBytes
 	unparseable bool
+
+	// Owned by the read loop.
+	badSaddrRun    int // consecutive SOCKADDR records that could not be decoded
+	lastSaddrAlert time.Time
 }
 
 func (w *AuditWatcher) clock() time.Time {
@@ -439,6 +456,31 @@ func (w *AuditWatcher) noteParsed() {
 	if recovered {
 		slog.Info("vsockwatch.audit.parse_recovered", "path", w.Path)
 	}
+}
+
+// noteSockaddr tracks whether SOCKADDR records can still be decoded. One with no
+// address family (no saddr, not hex, fewer than two bytes) cannot be matched
+// against the enclave address, so a run of them means connects are going unseen.
+// Any address family that decodes ends the run. While it goes on, the alert
+// repeats at most once per auditLostAlertInterval.
+func (w *AuditWatcher) noteSockaddr(ctx context.Context, saddr string) {
+	if raw, err := hex.DecodeString(saddr); err == nil && len(raw) >= 2 {
+		w.badSaddrRun = 0
+		return
+	}
+	w.badSaddrRun++
+	if w.badSaddrRun < auditUndecodableSockaddrThreshold {
+		return
+	}
+	now := w.clock()
+	if !w.lastSaddrAlert.IsZero() && now.Sub(w.lastSaddrAlert) < auditLostAlertInterval {
+		return
+	}
+	w.lastSaddrAlert = now
+	slog.Warn("vsockwatch.audit.sockaddr_undecodable", "path", w.Path, "consecutive", w.badSaddrRun,
+		"hint", "connect targets cannot be read from the audit log, so vsock connects may go undetected through auditd")
+	w.shipTamper(ctx, fmt.Sprintf("at least %d audit SOCKADDR records in a row could not be decoded; "+
+		"vsock-connect detection through auditd may be blind", auditUndecodableSockaddrThreshold))
 }
 
 // noteLag records how far behind the watcher is, from the timestamp of the
@@ -760,6 +802,9 @@ func (w *AuditWatcher) handleLine(ctx context.Context, corr *correlator, line st
 	}
 	w.noteParsed()
 	w.noteLag(ctx, rec.msgID)
+	if rec.recordType == "SOCKADDR" {
+		w.noteSockaddr(ctx, rec.fields["saddr"])
+	}
 	ev, ok := corr.feed(rec)
 	if !ok {
 		return
