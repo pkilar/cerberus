@@ -111,7 +111,10 @@ issuer, and the device-authorization and token endpoints its discovery document
 names. Any other scheme (`http://`, `file://`, none) is refused with an error
 before anything is sent, and `curl` is additionally pinned to https for both the
 request and any redirect (`--proto '=https' --proto-redir '=https'`). There is no
-opt-out; put a TLS-terminating proxy in front of a test server instead. Text
+opt-out; put a TLS-terminating proxy in front of a test server instead. `curl` is
+also run with `-q` first, so no `.curlrc` is read, wherever `HOME`, `CURL_HOME` or
+`XDG_CONFIG_HOME` points; set a proxy with `https_proxy` and a private CA with
+`CERBERUS_CACERT` or `CSSH_OIDC_CACERT`. Text
 that comes from the server or the IdP (error messages, the device-flow URL and
 code) is stripped of terminal control characters before it is printed: ESC
 sequences, C0 controls and DEL, and the C1 controls U+0080-U+009F (UTF-8 bytes `C2 80`

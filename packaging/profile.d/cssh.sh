@@ -196,6 +196,10 @@ _cssh_clean_line() {
     _cssh_clean_filter line
 }
 
+# Every curl call in this file starts with -q, which curl honours only as its
+# first argument: no curlrc is read, so none can switch off certificate
+# checking, follow redirects or set a proxy for a call that carries credentials.
+
 # _cssh_curl_cfg prints one line of curl config-file syntax, `OPTION = "VALUE"`,
 # for feeding to `curl -K -` on a pipe. This is how cssh gives curl anything
 # secret (bearer tokens, refresh tokens, client secrets, device codes): a
@@ -435,7 +439,7 @@ _cssh_oidc_token() {
     # OIDC discovery — locate the device-authorization and token endpoints.
     _tmp=$(mktemp "${TMPDIR:-/tmp}/cssh-oidc.XXXXXX") || return 1
     _code=$(
-        set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}'
+        set -- -q --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         curl "$@" "${_issuer%/}/.well-known/openid-configuration"
     )
@@ -470,7 +474,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: OIDC refresh request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+            set -- -q --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_cfg" | curl "$@" "$_tok_ep"
         )
@@ -496,7 +500,7 @@ _cssh_oidc_token() {
         if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
     ) || { printf 'cssh: device authorization request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
     _code=$(
-        set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+        set -- -q --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         printf '%s\n' "$_dcfg" | curl "$@" "$_dev_ep"
     )
@@ -555,7 +559,7 @@ _cssh_oidc_token() {
             if [ -n "$_secret" ]; then _cssh_curl_cfg data-urlencode "client_secret=$_secret" || exit 1; fi
         ) || { printf 'cssh: device token request holds a control character; refusing to send it\n' >&2; rm -f "$_tmp"; return 1; }
         _code=$(
-            set -- --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
+            set -- -q --silent --show-error --connect-timeout 10 --max-time 30 --proto '=https' --proto-redir '=https' -o "$_tmp" -w '%{http_code}' -K -
             [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
             printf '%s\n' "$_pcfg" | curl "$@" "$_tok_ep"
         )
@@ -598,7 +602,7 @@ _cssh_policy_fingerprint() {
     local _resp _code
     _resp=$(mktemp "${TMPDIR:-/tmp}/cssh-policy.XXXXXX" 2>/dev/null) || return 0
     _code=$(
-        set -- --silent --connect-timeout 5 --max-time 5 --proto '=https' --proto-redir '=https' -o "$_resp" -w '%{http_code}'
+        set -- -q --silent --connect-timeout 5 --max-time 5 --proto '=https' --proto-redir '=https' -o "$_resp" -w '%{http_code}'
         [ -n "$_cacert" ] && set -- "$@" --cacert "$_cacert"
         if [ -n "$_hdr" ]; then
             set -- "$@" -K -
@@ -1096,7 +1100,7 @@ EOF
                 }
             fi
             http_code=$(
-                set -- --silent --show-error --connect-timeout 10 --max-time 30 \
+                set -- -q --silent --show-error --connect-timeout 10 --max-time 30 \
                     -H 'Content-Type: application/json' \
                     --data-binary "$req_json" \
                     --proto '=https' --proto-redir '=https' \
