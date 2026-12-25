@@ -76,6 +76,37 @@ keytab_path: "/etc/krb5.keytab"
 #     keytab. Looking for HTTP/<the name the client used>".
 service_principal: ""
 
+# Realms whose tickets must carry a PAC (optional; list every realm served by
+# Active Directory).
+#
+# A Kerberos ticket names its client, but an Active Directory KDC writes there
+# the name the requester asked for, and it resolves that name through more than
+# one attribute of an account. The PAC inside the same ticket names the account
+# the KDC actually authenticated (its sAMAccountName). The API refuses a ticket
+# whose client name differs from the account in its PAC: always, for every
+# realm, with nothing to configure.
+#
+#   - That check needs a PAC to read, and a requester can ask the KDC to leave
+#     the PAC out. List a realm here and a ticket from it WITHOUT a PAC is
+#     refused as well (auth.kerberos.pac_missing).
+#   - Do NOT list a realm whose KDC issues no PAC (MIT, Heimdal): every ticket
+#     from it would be refused.
+#   - Matching ignores case. An entry is a bare realm name: no '@', no
+#     whitespace.
+#   - A realm that sends a PAC but is not listed is reported once per start as
+#     auth.kerberos.pac_not_required. Add it here.
+#   - Users authenticate under their account name. A ticket obtained under
+#     another name for the same account (for example a userPrincipalName whose
+#     first part differs from the account name) is refused with
+#     auth.kerberos.pac_name_mismatch.
+#
+# Whatever the realm, only a one-part client name of the ordinary principal
+# type is accepted (alice, WEB1$). A multi-part name such as
+# host/build.example.com or alice/admin, and an enterprise name (user@domain
+# requested as a single name), are refused with auth.kerberos.name_refused.
+# require_pac_realms:
+#   - CORP.EXAMPLE.COM
+
 # IP address and port to listen on, default ":8443" if not specified
 listen: ""
 

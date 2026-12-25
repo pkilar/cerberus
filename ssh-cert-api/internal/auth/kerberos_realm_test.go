@@ -150,7 +150,7 @@ func TestAuthenticateRequest_RealmMismatchLogTruncatesAuthenticatorRealm(t *test
 
 // Positive control for the rejection test (same ticket, matching realm), and
 // proof the identity is the ticket's realm, including a non-default client
-// realm and a multi-component cname.
+// realm.
 func TestAuthenticateRequest_IdentityComesFromTicket(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -161,7 +161,6 @@ func TestAuthenticateRequest_IdentityComesFromTicket(t *testing.T) {
 	}{
 		{"default", "EXAMPLE.COM", types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, "alice"), "alice", "EXAMPLE.COM"},
 		{"other realm", "CORP.EXAMPLE.ORG", types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, "alice"), "alice", "CORP.EXAMPLE.ORG"},
-		{"multi-component cname", "EXAMPLE.COM", types.NewPrincipalName(nametype.KRB_NT_PRINCIPAL, "bob/admin"), "bob/admin", "EXAMPLE.COM"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -130,7 +130,8 @@ func main() {
 	}
 
 	// --- 2. Initialize Dependencies ---
-	kerberosAuthenticator, err := auth.NewKerberosAuthenticator(cfg.KeytabPath, cfg.ServicePrincipal)
+	kerberosAuthenticator, err := auth.NewKerberosAuthenticator(cfg.KeytabPath, cfg.ServicePrincipal,
+		auth.RequirePAC(cfg.RequirePACRealms))
 	if err != nil {
 		log.Fatalf("Failed to initialize Kerberos authenticator: %v", err)
 	}

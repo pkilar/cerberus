@@ -158,6 +158,9 @@ keytab_path: "/etc/krb5.keytab"
 # Omitted: use the entry for the SPN named in each client's ticket.
 service_principal: ""
 
+# Optional: realms whose tickets must carry a PAC. List every Active Directory realm.
+# require_pac_realms: ["CORP.EXAMPLE.COM"]
+
 # Listen address (default: ":8443")
 listen: ":8443"
 
@@ -237,6 +240,14 @@ In the `cssh` client: `cssh --self --sign-only` explicitly fetches your own cert
 - **LDAP-backed groups are unaffected.** `strip_realms` touches only the static `members:` lookup. The LDAP resolver always receives the full `uid@REALM` string, so realm routing for `ldap_groups:` is unchanged.
 - **Matching is case-sensitive.** Kerberos realms are conventionally uppercase; a lowercase entry strips nothing and is surfaced at startup as `slog.Warn("config.strip_realm.lowercase", "key", ...)`. A blank/whitespace entry is a hard startup failure.
 - Audit logs (`auth.success`, `sign.request`) and the per-principal rate limiter always key on the full `uid@REALM`, regardless of this setting (the limiter folds the key to lower case, so `Alice@REALM` and `alice@REALM` share one bucket; the logs and KeyID keep the exact spelling).
+
+**Kerberos client names and the PAC** (`require_pac_realms:`): the name in a Kerberos ticket is the name the requester asked the KDC for. An Active Directory KDC resolves that name through more than one attribute of an account, so the name in a ticket is not always the account's own name; the PAC in the same ticket carries the account name (sAMAccountName) of the account the KDC authenticated. The API checks three things on every ticket, after the ticket and its authenticator have verified:
+
+- **The client name must be a login.** Only a one-part name of the ordinary principal type is accepted (`alice`, `WEB1$`). A multi-part name (`host/build.example.com`, `alice/admin`) and any other name type, including an enterprise name (`user@domain` requested as one name), are refused with `auth.kerberos.name_refused`. A static `members:` entry written as a multi-part name can therefore never match; it is reported at startup as `config.member.multi_part_name`.
+- **A PAC must name the client.** When the ticket carries a PAC, the account name in it must equal the ticket's client name, ignoring ASCII case only. A mismatch is refused with `auth.kerberos.pac_name_mismatch`. This is always on and needs no configuration. Users must therefore authenticate under their account name: a ticket obtained under another name for the same account (a userPrincipalName whose first part differs from the account name, for example) is refused.
+- **A listed realm must present a PAC.** The check above needs a PAC to read, and a requester can ask an Active Directory KDC to leave it out. List every Active Directory realm under the top-level `require_pac_realms:` and a ticket from one of them without a PAC is refused with `auth.kerberos.pac_missing`. Matching ignores case; an entry must be a bare realm name (an entry with `@`, whitespace or a control character is a hard startup failure). Do **not** list a realm whose KDC issues no PAC (MIT, Heimdal): every ticket from it would be refused. A realm that sends a PAC but is not listed is logged once per start as `auth.kerberos.pac_not_required`; treat that line as a to-do. The list in force is logged at startup as `auth.kerberos.pac_required`.
+
+The setting decides which tickets are accepted, not what an accepted identity is issued, so it is not part of the policy fingerprint and changing it does not make clients re-sign.
 
 ### OIDC / OAuth Bearer Authentication
 
@@ -1155,6 +1166,11 @@ EIF builds can be done on any build host that has Go, Docker (with `buildx`), `n
 | `Authentication required` (HTTP 401) | Missing or invalid Kerberos ticket                | Run `kinit user@REALM.COM`; verify the keytab is valid with `klist -k` |
 | `auth.failed` with `matching key not found in keytab. Looking for "HTTP/<host>"` | The client obtained a ticket for a different SPN than the keytab holds — typically the host's FQDN or a load-balancer name, while the keytab was exported for the service's canonical SPN | If the KDC issues both SPNs with one key (AD: SPNs on one account), set `service_principal: "HTTP/<keytab SPN>"` so that entry decrypts every ticket. Otherwise add the requested SPN to the keytab (`ktutil`/`ktpass`), or make clients target the canonical name (curl derives the SPN from the URL host; MIT krb5 may canonicalize it via DNS — see `dns_canonicalize_hostname` in `krb5.conf`). A bare hostname in `service_principal` is rejected at startup. |
 | `Clock skew too great`               | Time difference between client and server > 5 min | Sync clocks with NTP: `chronyc tracking` or `ntpdate pool.ntp.org`     |
+| `auth.kerberos.pac_name_mismatch` (HTTP 401) | The ticket's client name is not the account named in its PAC: the user ran `kinit` under another name for their account (for example a userPrincipalName whose first part differs from the account name), or the name was obtained through a look-alike account | Have the user `kinit` with the account name shown as `pac_name` in the log line. If the user did nothing unusual, investigate the account named by `pac_name`: someone holds a ticket that says `name` for it |
+| `auth.kerberos.pac_missing` (HTTP 401) | A ticket from a realm listed in `require_pac_realms` carried no PAC | If the realm's KDC really issues no PAC (MIT, Heimdal), remove it from `require_pac_realms`. In an Active Directory realm, check that the service account does not have "do not require authorization data" set (`NO_AUTH_DATA_REQUIRED`); otherwise treat it as an attempt to avoid the PAC check |
+| `auth.kerberos.name_refused` (HTTP 401) | The ticket's client name is multi-part (`host/x`, `user/admin`) or not of the ordinary principal type (`name_type` other than 1, for example an enterprise name) | Authenticate as a user or machine account under its one-part name. Service and instance principals cannot request certificates |
+| `auth.kerberos.pac_not_required` at Warn, once per realm | Tickets from that realm carry a PAC, but the realm is not in `require_pac_realms`, so a ticket without one is accepted unchecked | Add the realm to `require_pac_realms` and restart the API |
+| `auth.kerberos.parser_panic` at Warn | A malformed token made the Kerberos library panic; the request was refused with 401 and the service kept running | Nothing to fix on the host. Repeated lines from one `remote_addr` are probing; block the source at the network layer |
 
 ### Authorization Failures
 

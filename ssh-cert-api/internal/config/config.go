@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pkilar/cerberus/messages"
 
@@ -52,6 +53,15 @@ type Config struct {
 	// LDAP-backed groups is unaffected — the resolver always sees the full
 	// user@REALM string.
 	StripRealms []string `yaml:"strip_realms"`
+
+	// RequirePACRealms lists the Kerberos realms whose tickets must carry a PAC:
+	// every realm served by Active Directory. A ticket from a listed realm with
+	// no PAC is refused. The API always refuses a ticket whose client name
+	// differs from the account its PAC names, but a requester can ask an Active
+	// Directory KDC to leave the PAC out, and without this list such a ticket
+	// passes unchecked. Matching ignores case. Leave a realm out if its KDC
+	// issues no PAC (MIT, Heimdal): its tickets would all be refused.
+	RequirePACRealms []string `yaml:"require_pac_realms"`
 
 	// SelfPrincipal enables self-service certificates for a user's own identity
 	// (the short uid of the authenticated Kerberos principal). Disabled unless
@@ -528,6 +538,17 @@ func (c *Config) Validate() error {
 	for i, realm := range c.StripRealms {
 		if strings.TrimSpace(realm) == "" {
 			return fmt.Errorf("strip_realms[%d] must not be empty or whitespace", i)
+		}
+	}
+
+	// A require_pac_realms entry that is not exactly a realm name matches no
+	// ticket, which leaves the requirement off for the realm the operator meant.
+	for i, realm := range c.RequirePACRealms {
+		if realm == "" || strings.Contains(realm, "@") || strings.ContainsFunc(realm, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) {
+			return fmt.Errorf("require_pac_realms[%d] %q is not a realm name: write the bare realm (CORP.EXAMPLE.COM), "+
+				"with no '@', whitespace or control characters", i, realm)
 		}
 	}
 
@@ -1194,7 +1215,7 @@ func (c *Config) validateOAuth() error {
 // elsewhere is exact, but a label differing from a real realm only in case is a
 // trap for the operator, not a separate namespace worth preserving. The sources
 // are every place a Kerberos realm is stated: LDAP backend realms, strip_realms,
-// the @REALM part of static members, and service_principal.
+// require_pac_realms, the @REALM part of static members, and service_principal.
 func (c *Config) kerberosRealmReference(realm string) string {
 	for _, b := range c.LDAP {
 		if slices.ContainsFunc(b.Realms, func(r string) bool { return strings.EqualFold(r, realm) }) {
@@ -1203,6 +1224,9 @@ func (c *Config) kerberosRealmReference(realm string) string {
 	}
 	if slices.ContainsFunc(c.StripRealms, func(r string) bool { return strings.EqualFold(r, realm) }) {
 		return "strip_realms"
+	}
+	if slices.ContainsFunc(c.RequirePACRealms, func(r string) bool { return strings.EqualFold(r, realm) }) {
+		return "require_pac_realms"
 	}
 	for _, name := range slices.Sorted(maps.Keys(c.Groups)) {
 		for _, m := range c.Groups[name].Members {
@@ -1229,6 +1253,7 @@ const (
 	WarnLDAPRealmLowercase           = "config.ldap.realm_lowercase"
 	WarnLDAPTLSModeNone              = "config.ldap.tls_mode_none"
 	WarnLDAPSRVSystemRoots           = "config.ldap.srv_system_roots"
+	WarnMemberMultiPartName          = "config.member.multi_part_name"
 	WarnStripRealmLowercase          = "config.strip_realm.lowercase"
 	WarnSelfPrincipalRealmLowercase  = "config.self_principal.realm_lowercase"
 	WarnOAuthIssuerNotHTTPS          = "config.oauth.issuer_not_https"
@@ -1273,6 +1298,25 @@ func (c *Config) Warnings() []Warning {
 					Group:  name,
 					Key:    k,
 					Detail: "rename to " + k + "@<domain> per PROTOCOL.certkeys §4",
+				})
+			}
+		}
+		// Only a one-part Kerberos client name authenticates, so a member whose
+		// name has a "/" before its realm (a service such as
+		// host/build.example.com, an instance such as alice/admin) matches no
+		// caller. The entry grants nothing; say so instead of leaving it to be
+		// found as a failed login.
+		for _, m := range group.Members {
+			client := m
+			if at := strings.LastIndex(m, "@"); at >= 0 {
+				client = m[:at]
+			}
+			if strings.Contains(client, "/") {
+				warns = append(warns, Warning{
+					Kind:   WarnMemberMultiPartName,
+					Group:  name,
+					Key:    m,
+					Detail: "multi-part Kerberos client names are refused at authentication (auth.kerberos.name_refused); this member can never match",
 				})
 			}
 		}
